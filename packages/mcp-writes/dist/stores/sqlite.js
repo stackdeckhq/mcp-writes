@@ -1,0 +1,132 @@
+import { WriteSafetyError } from "../errors.js";
+import { DEFAULT_SPENT_KEY_RETENTION_MS, deadline, retention, timestamp } from "../time.js";
+import { serializeReceipt, sqlClaimRecord } from "./sql-record.js";
+const TABLE_NAME_PATTERN = /^[a-z_][a-z0-9_]{0,62}(?![\s\S])/;
+const DEFAULT_TABLE_NAME = "mcp_write_receipts";
+export function sqliteSchemaSql(tableName = DEFAULT_TABLE_NAME) {
+    if (!TABLE_NAME_PATTERN.test(tableName)) {
+        throw new WriteSafetyError("validation", "Invalid SQLite tableName.", { details: { field: "tableName" } });
+    }
+    return `CREATE TABLE IF NOT EXISTS ${tableName} (
+  scope TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('in_progress', 'succeeded')),
+  claim_token TEXT,
+  input_hash TEXT NOT NULL,
+  receipt_json TEXT,
+  created_at_ms INTEGER NOT NULL,
+  completed_at_ms INTEGER,
+  lease_expires_at_ms INTEGER,
+  expires_at_ms INTEGER,
+  retain_until_ms INTEGER,
+  PRIMARY KEY (scope, operation, idempotency_key)
+);
+CREATE INDEX IF NOT EXISTS ${tableName}_expires_at_idx ON ${tableName}(expires_at_ms);`;
+}
+export const SQLITE_SCHEMA_SQL = sqliteSchemaSql();
+function keyParams(key) {
+    return [key.scope, key.operation, key.idempotencyKey];
+}
+export function createSqliteStore(options) {
+    const table = options.tableName ?? DEFAULT_TABLE_NAME;
+    const schemaSql = sqliteSchemaSql(table);
+    const { db } = options;
+    const keyWhere = "scope = ? AND operation = ? AND idempotency_key = ?";
+    const ownedWhere = `${keyWhere} AND status = 'in_progress' AND claim_token = ?`;
+    function transaction(fn) {
+        if (db.inTransaction) {
+            throw new WriteSafetyError("store_error", "SQLite write store requires a connection outside application transactions.");
+        }
+        try {
+            db.exec("BEGIN IMMEDIATE");
+        }
+        catch (cause) {
+            throw new WriteSafetyError("store_error", "SQLite write store could not start its transaction.", { cause });
+        }
+        try {
+            const value = fn();
+            db.exec("COMMIT");
+            return value;
+        }
+        catch (err) {
+            try {
+                db.exec("ROLLBACK");
+            }
+            catch {
+                // Preserve the original failure.
+            }
+            throw err;
+        }
+    }
+    return {
+        schemaSql,
+        init() {
+            transaction(() => {
+                db.exec(schemaSql);
+                const column = db.prepare(`SELECT name FROM pragma_table_info('${table}') WHERE name = 'retain_until_ms'`).get();
+                if (!column)
+                    db.exec(`ALTER TABLE ${table} ADD COLUMN retain_until_ms INTEGER`);
+                db.exec(`UPDATE ${table} SET retain_until_ms = MAX(expires_at_ms, completed_at_ms + ${DEFAULT_SPENT_KEY_RETENTION_MS})
+          WHERE status = 'succeeded' AND retain_until_ms IS NULL;
+          CREATE INDEX IF NOT EXISTS ${table}_retain_until_idx ON ${table}(retain_until_ms);`);
+            });
+        },
+        claim(input) {
+            const key = keyParams(input);
+            return Promise.resolve().then(() => transaction(() => {
+                const now = timestamp(input.nowMs ?? Date.now());
+                const lease = deadline(now, input.leaseMs, "leaseMs");
+                const row = db.prepare(`SELECT * FROM ${table} WHERE ${keyWhere}`).get(...key);
+                if (row) {
+                    const existing = sqlClaimRecord(row, now);
+                    if (existing.outcome !== "existing" || existing.record.replayUnavailable ||
+                        now < (existing.record.retainUntilMs ?? existing.record.expiresAtMs))
+                        return existing;
+                    db.prepare(`DELETE FROM ${table} WHERE ${keyWhere}`).run(...key);
+                }
+                db.prepare(`INSERT INTO ${table} (scope, operation, idempotency_key, status, claim_token,
+          input_hash, created_at_ms, lease_expires_at_ms) VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?)`)
+                    .run(...key, input.claimToken, input.inputHash, now, lease);
+                return { outcome: "claimed" };
+            }));
+        },
+        complete(input) {
+            const key = keyParams(input);
+            return Promise.resolve().then(() => transaction(() => {
+                const now = timestamp(input.nowMs ?? Date.now());
+                const expires = deadline(now, input.ttlMs, "ttlMs");
+                const retainUntil = deadline(now, retention(input.ttlMs, input.spentKeyRetentionMs), "spentKeyRetentionMs");
+                const receipt = serializeReceipt(input.receipt, input.replayUnavailable);
+                const changed = db.prepare(`UPDATE ${table} SET status = 'succeeded', receipt_json = ?,
+          completed_at_ms = ?, expires_at_ms = ?, retain_until_ms = ?, lease_expires_at_ms = NULL
+          WHERE ${ownedWhere}`).run(receipt, now, expires, retainUntil, ...key, input.claimToken);
+                if (Number(changed.changes) > 0)
+                    return { updated: true };
+                const record = db.prepare(`SELECT 1 FROM ${table} WHERE ${keyWhere} AND status = 'succeeded' AND claim_token = ?`)
+                    .get(...key, input.claimToken);
+                return { updated: record !== undefined };
+            }));
+        },
+        release(input) {
+            return Promise.resolve().then(() => transaction(() => {
+                const changed = db.prepare(`DELETE FROM ${table} WHERE ${ownedWhere}`).run(...keyParams(input), input.claimToken);
+                return { released: Number(changed.changes) > 0 };
+            }));
+        },
+        extendLease(input) {
+            return Promise.resolve().then(() => transaction(() => {
+                const now = timestamp(input.nowMs ?? Date.now());
+                const expires = deadline(now, input.leaseMs, "leaseMs");
+                const changed = db.prepare(`UPDATE ${table} SET lease_expires_at_ms = MAX(lease_expires_at_ms, ?)
+          WHERE ${ownedWhere} AND lease_expires_at_ms > ?`).run(expires, ...keyParams(input), input.claimToken, now);
+                return Number(changed.changes) > 0;
+            }));
+        },
+        purgeExpired(beforeMs) {
+            const changed = transaction(() => db.prepare(`DELETE FROM ${table} WHERE status = 'succeeded' AND receipt_json IS NOT NULL AND retain_until_ms <= ?`)
+                .run(timestamp(beforeMs, "beforeMs")));
+            return Number(changed.changes);
+        },
+    };
+}

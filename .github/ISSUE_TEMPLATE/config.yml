@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/stackdeckhq/mcp-writes/security/policy
+    about: Report security issues privately instead of opening a public issue.
+  - name: Interactive demo and docs
+    url: https://stackdeck.dev/mcp-writes
+    about: Read the quick starts, retry demo, and agent retry rules.

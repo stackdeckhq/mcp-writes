@@ -1,0 +1,25 @@
+{
+  "cases": [
+    {
+      "prefix": "mcp-writes:",
+      "scope": "tenant:west",
+      "operation": "refund!",
+      "key": "refund!",
+      "expected": "mcp-writes:tenant%3Awest:refund%21:refund%21"
+    },
+    {
+      "prefix": "writes:",
+      "scope": "東京 😀",
+      "operation": "issue: refund()",
+      "key": "a~b-c_d.e'*%",
+      "expected": "writes:%E6%9D%B1%E4%BA%AC%20%F0%9F%98%80:issue%3A%20refund%28%29:a~b-c_d.e%27%2A%25"
+    },
+    {
+      "prefix": "prefix:",
+      "scope": "a b",
+      "operation": "c:d",
+      "key": "a%3Ab",
+      "expected": "prefix:a%20b:c%3Ad:a%253Ab"
+    }
+  ]
+}

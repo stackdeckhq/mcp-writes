@@ -1,0 +1,40 @@
+name: Bug report
+description: A package, store adapter, or MCP integration behaves incorrectly.
+labels: ['bug']
+body:
+  - type: input
+    id: package
+    attributes:
+      label: Package and version
+      description: Name the package and version (@stackdeck/mcp-writes on npm, stackdeck-mcp-writes on PyPI or crates.io).
+      placeholder: '@stackdeck/mcp-writes 0.1.0'
+    validations:
+      required: true
+  - type: input
+    id: runtime
+    attributes:
+      label: Runtime, MCP SDK, and store
+      description: Give your language runtime, MCP SDK or FastMCP version, and store (Memory, SQLite, PostgreSQL, Redis).
+      placeholder: 'Node 22.14.0, @modelcontextprotocol/sdk 1.32.1, PostgreSQL 18'
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Smallest code snippet and sequence of calls that reproduces the bug.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Observed outcome, error code, or stack trace.
+    validations:
+      required: true

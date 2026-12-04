@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stackdeck-mcp-writes"
+version = "0.1.0"
+description = "Safe writes for MCP servers: idempotency keys, conflict checks, in-flight locks, dry-run previews, and write receipts. Zero dependencies."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "StackDeck" }]
+dependencies = []
+keywords = ["mcp", "model-context-protocol", "idempotency", "write-safety", "dry-run", "ai-agents", "stackdeck"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://stackdeck.dev/mcp-writes"
+Documentation = "https://github.com/stackdeckhq/mcp-writes/blob/main/SPEC.md"
+Source = "https://github.com/stackdeckhq/mcp-writes"
+Issues = "https://github.com/stackdeckhq/mcp-writes/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+stackdeck_mcp_writes = ["py.typed"]

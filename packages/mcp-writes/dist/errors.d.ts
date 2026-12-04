@@ -1,0 +1,32 @@
+/** Typed error codes defined by StackDeck MCP Writes SPEC.md section 6. */
+export declare const WRITE_SAFETY_ERROR_CODES: readonly ["validation", "forbidden", "conflict", "in_progress", "expired", "replay_unavailable", "outcome_unknown", "approval_required", "store_error"];
+export type WriteSafetyErrorCode = (typeof WRITE_SAFETY_ERROR_CODES)[number];
+export interface WriteSafetyErrorOptions {
+    details?: Record<string, unknown> | undefined;
+    retryable?: boolean | undefined;
+    cause?: unknown;
+}
+export interface WriteSafetyErrorPayload {
+    ok: false;
+    error: {
+        code: WriteSafetyErrorCode;
+        message: string;
+        status: number;
+        retryable: boolean;
+        details?: Record<string, unknown>;
+    };
+}
+export declare class WriteSafetyError extends Error {
+    readonly code: WriteSafetyErrorCode;
+    readonly status: number;
+    readonly httpStatus: number;
+    readonly retryable: boolean;
+    readonly details: Record<string, unknown> | undefined;
+    constructor(code: WriteSafetyErrorCode, message: string, options?: WriteSafetyErrorOptions);
+    toPayload(): WriteSafetyErrorPayload;
+}
+export declare function isWriteSafetyError(value: unknown): value is WriteSafetyError;
+/** The handler failed before attempting any external side effect. */
+export declare class PreEffectError extends WriteSafetyError {
+    constructor(message: string, options?: WriteSafetyErrorOptions);
+}

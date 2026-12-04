@@ -1,0 +1,233 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "name": "fresh_write_and_exact_replay",
+      "leaseMs": 10000,
+      "ttlMs": 60000,
+      "steps": [
+        {
+          "atMs": 1000,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "idempotencyKey": "refund-001",
+          "intent": "Customer asked for refund",
+          "input": { "invoiceId": "inv_1", "cents": 2500 },
+          "handlerResult": { "refundId": "re_1", "cents": 2500 },
+          "expect": { "ok": true, "dryRun": false, "replay": false, "result": { "refundId": "re_1", "cents": 2500 } }
+        },
+        {
+          "atMs": 2000,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "idempotencyKey": "refund-001",
+          "intent": "Retrying after timeout with different wording",
+          "input": { "cents": 2500, "invoiceId": "inv_1" },
+          "handlerResult": { "refundId": "re_should_not_run", "cents": 2500 },
+          "expect": { "ok": true, "dryRun": false, "replay": true, "result": { "refundId": "re_1", "cents": 2500 } }
+        }
+      ],
+      "expectHandlerCalls": 1
+    },
+    {
+      "name": "input_mismatch_raises_conflict",
+      "leaseMs": 10000,
+      "ttlMs": 60000,
+      "steps": [
+        {
+          "atMs": 1000,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "idempotencyKey": "refund-002",
+          "input": { "invoiceId": "inv_1", "cents": 2500 },
+          "handlerResult": { "refundId": "re_2" },
+          "expect": { "ok": true, "dryRun": false, "replay": false }
+        },
+        {
+          "atMs": 1500,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "idempotencyKey": "refund-002",
+          "input": { "invoiceId": "inv_1", "cents": 9900 },
+          "handlerResult": { "refundId": "re_bad" },
+          "expect": { "ok": false, "errorCode": "conflict", "retryable": false }
+        }
+      ],
+      "expectHandlerCalls": 1
+    },
+    {
+      "name": "scope_isolates_identical_keys",
+      "leaseMs": 10000,
+      "ttlMs": 60000,
+      "steps": [
+        {
+          "atMs": 1000,
+          "operation": "invoices.refund",
+          "scope": "ws_alpha",
+          "idempotencyKey": "shared-key",
+          "input": { "cents": 100 },
+          "handlerResult": { "id": "a" },
+          "expect": { "ok": true, "dryRun": false, "replay": false, "result": { "id": "a" } }
+        },
+        {
+          "atMs": 1000,
+          "operation": "invoices.refund",
+          "scope": "ws_beta",
+          "idempotencyKey": "shared-key",
+          "input": { "cents": 100 },
+          "handlerResult": { "id": "b" },
+          "expect": { "ok": true, "dryRun": false, "replay": false, "result": { "id": "b" } }
+        }
+      ],
+      "expectHandlerCalls": 2
+    },
+    {
+      "name": "operation_isolates_identical_keys",
+      "leaseMs": 10000,
+      "ttlMs": 60000,
+      "steps": [
+        {
+          "atMs": 1000,
+          "operation": "tasks.create",
+          "scope": "ws_1",
+          "idempotencyKey": "op-key",
+          "input": { "title": "Ship" },
+          "handlerResult": { "id": "t_1" },
+          "expect": { "ok": true, "dryRun": false, "replay": false, "result": { "id": "t_1" } }
+        },
+        {
+          "atMs": 1000,
+          "operation": "notes.create",
+          "scope": "ws_1",
+          "idempotencyKey": "op-key",
+          "input": { "title": "Ship" },
+          "handlerResult": { "id": "n_1" },
+          "expect": { "ok": true, "dryRun": false, "replay": false, "result": { "id": "n_1" } }
+        }
+      ],
+      "expectHandlerCalls": 2
+    },
+    {
+      "name": "missing_or_invalid_idempotency_key_rejected",
+      "leaseMs": 10000,
+      "ttlMs": 60000,
+      "steps": [
+        {
+          "atMs": 1000,
+          "operation": "tasks.create",
+          "scope": "ws_1",
+          "input": { "title": "No key" },
+          "handlerResult": { "id": "never" },
+          "expect": { "ok": false, "errorCode": "validation", "retryable": false }
+        },
+        {
+          "atMs": 1000,
+          "operation": "tasks.create",
+          "scope": "ws_1",
+          "idempotencyKey": "has space",
+          "input": { "title": "Bad key" },
+          "handlerResult": { "id": "never" },
+          "expect": { "ok": false, "errorCode": "validation", "retryable": false }
+        }
+      ],
+      "expectHandlerCalls": 0
+    },
+    {
+      "name": "dry_run_previews_without_mutating_or_consuming_key",
+      "leaseMs": 10000,
+      "ttlMs": 60000,
+      "steps": [
+        {
+          "atMs": 1000,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "dryRun": true,
+          "input": { "cents": 500 },
+          "previewResult": { "willRefundCents": 500, "reversible": false },
+          "handlerResult": { "id": "never" },
+          "expect": { "ok": true, "dryRun": true, "replay": false, "preview": { "willRefundCents": 500, "reversible": false } }
+        },
+        {
+          "atMs": 1200,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "idempotencyKey": "after-dry-run",
+          "input": { "cents": 500 },
+          "previewResult": { "willRefundCents": 500, "reversible": false },
+          "handlerResult": { "id": "re_real" },
+          "expect": { "ok": true, "dryRun": false, "replay": false, "result": { "id": "re_real" } }
+        }
+      ],
+      "expectHandlerCalls": 1
+    },
+    {
+      "name": "dry_run_without_preview_hook_fails_validation",
+      "leaseMs": 10000,
+      "ttlMs": 60000,
+      "steps": [
+        {
+          "atMs": 1000,
+          "operation": "tasks.delete",
+          "scope": "ws_1",
+          "dryRun": true,
+          "input": { "id": "t_1" },
+          "handlerResult": { "deleted": true },
+          "expect": { "ok": false, "errorCode": "validation", "retryable": false }
+        }
+      ],
+      "expectHandlerCalls": 0
+    },
+    {
+      "name": "expired_receipt_refuses_reuse",
+      "leaseMs": 10000,
+      "ttlMs": 5000,
+      "steps": [
+        {
+          "atMs": 1000,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "idempotencyKey": "exp-001",
+          "input": { "cents": 100 },
+          "handlerResult": { "id": "re_exp" },
+          "expect": { "ok": true, "dryRun": false, "replay": false }
+        },
+        {
+          "atMs": 6000,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "idempotencyKey": "exp-001",
+          "input": { "cents": 100 },
+          "handlerResult": { "id": "re_never" },
+          "expect": { "ok": false, "errorCode": "expired", "retryable": false }
+        }
+      ],
+      "expectHandlerCalls": 1
+    },
+    {
+      "name": "ambiguous_handler_failure_keeps_the_binding_after_lease_expiry",
+      "leaseMs": 10000,
+      "ttlMs": 60000,
+      "steps": [
+        {
+          "atMs": 1000,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "idempotencyKey": "flaky-001",
+          "input": { "cents": 300 },
+          "handlerThrows": "stripe 503",
+          "expect": { "ok": false, "errorCode": "outcome_unknown", "retryable": false }
+        },
+        {
+          "atMs": 700000000,
+          "operation": "invoices.refund",
+          "scope": "ws_1",
+          "idempotencyKey": "flaky-001",
+          "input": { "cents": 300 },
+          "handlerResult": { "id": "re_recovered" },
+          "expect": { "ok": false, "errorCode": "replay_unavailable", "retryable": false }
+        }
+      ],
+      "expectHandlerCalls": 1
+    }
+  ]
+}
