@@ -1,10 +1,12 @@
 import { WriteSafetyError } from "../errors.ts";
-import { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, deadline, retention, timestamp } from "../time.ts";
+import { DEFAULT_SPENT_KEY_RETENTION_MS, deadline, retention, timestamp } from "../time.ts";
 import type { ClaimResult, ListStuckOptions, ReconcilableWriteStore, ReconcileInput, StoreKey } from "../types.ts";
-import { parseStuckLimit, serializeReceipt, sqlClaimRecord, sqlStuckRecord } from "./sql-record.ts";
+import { parseStuckCursor, parseStuckLimit, serializeReceipt, sqlClaimRecord, sqlStuckRecord, validateReconcile } from "./sql-record.ts";
 
 const TABLE_NAME_PATTERN = /^[a-z_][a-z0-9_]{0,62}(?![\s\S])/;
 const DEFAULT_TABLE_NAME = "mcp_write_receipts";
+const STUCK_FIELDS = "scope, operation, idempotency_key, status, input_hash, created_at_ms, completed_at_ms, lease_expires_at_ms, claim_token";
+const STUCK_ORDER = "created_at_ms, scope COLLATE BINARY, operation COLLATE BINARY, idempotency_key COLLATE BINARY";
 
 export type SqliteParam = string | number | bigint | Uint8Array | null;
 
@@ -170,6 +172,7 @@ export function createSqliteStore(options: SqliteStoreOptions): SqliteWriteStore
     listStuck(options: ListStuckOptions = {}) {
       const now = timestamp(options.nowMs ?? Date.now());
       const limit = parseStuckLimit(options.limit);
+      const after = parseStuckCursor(options.cursor);
       return Promise.resolve().then(() => transaction(() => {
         const clauses = ["((status = 'in_progress' AND lease_expires_at_ms <= ?) OR (status = 'succeeded' AND receipt_json IS NULL))"];
         const params: SqliteParam[] = [now];
@@ -181,10 +184,13 @@ export function createSqliteStore(options: SqliteStoreOptions): SqliteWriteStore
           clauses.push("operation = ?");
           params.push(options.operation);
         }
+        if (after !== undefined) {
+          clauses.push(`(${STUCK_ORDER}) > (?, ?, ?, ?)`);
+          params.push(...after);
+        }
         params.push(limit);
-        const rows = db.prepare(`SELECT scope, operation, idempotency_key, status, input_hash,
-          created_at_ms, completed_at_ms, lease_expires_at_ms FROM ${table}
-          WHERE ${clauses.join(" AND ")} ORDER BY created_at_ms ASC LIMIT ?`).all(...params);
+        const rows = db.prepare(`SELECT ${STUCK_FIELDS} FROM ${table}
+          WHERE ${clauses.join(" AND ")} ORDER BY ${STUCK_ORDER} LIMIT ?`).all(...params);
         return rows.map((row) => sqlStuckRecord(row));
       }));
     },
@@ -193,19 +199,20 @@ export function createSqliteStore(options: SqliteStoreOptions): SqliteWriteStore
       const key = keyParams(input);
       const stuckWhere = `${keyWhere} AND input_hash = ? AND ((status = 'in_progress' AND lease_expires_at_ms <= ?) OR (status = 'succeeded' AND receipt_json IS NULL))`;
       return Promise.resolve().then(() => transaction(() => {
-        const now = timestamp(input.nowMs ?? Date.now());
+        const { now, ttlMs, retainMs } = validateReconcile(input);
+        const row = db.prepare(`SELECT ${STUCK_FIELDS} FROM ${table} WHERE ${stuckWhere}`).get(...key, input.inputHash, now);
+        if (!row || sqlStuckRecord(row).revision !== input.revision) return { updated: false };
+        // BEGIN IMMEDIATE holds the write lock from the revision check through the mutation.
         if (input.action === "release") {
-          const changed = db.prepare(`DELETE FROM ${table} WHERE ${stuckWhere}`).run(...key, input.inputHash, now);
+          const changed = db.prepare(`DELETE FROM ${table} WHERE ${keyWhere}`).run(...key);
           return { updated: Number(changed.changes) > 0 };
         }
-        const ttlMs = input.ttlMs ?? DEFAULT_TTL_MS;
-        const retainMs = retention(ttlMs, input.spentKeyRetentionMs ?? DEFAULT_SPENT_KEY_RETENTION_MS);
         const expires = deadline(now, ttlMs, "ttlMs");
         const retainUntil = deadline(now, retainMs, "spentKeyRetentionMs");
         const receipt = serializeReceipt(input.receipt, false);
         const changed = db.prepare(`UPDATE ${table} SET status = 'succeeded', claim_token = NULL, receipt_json = ?,
           completed_at_ms = ?, expires_at_ms = ?, retain_until_ms = ?, lease_expires_at_ms = NULL
-          WHERE ${stuckWhere}`).run(receipt, now, expires, retainUntil, ...key, input.inputHash, now);
+          WHERE ${keyWhere}`).run(receipt, now, expires, retainUntil, ...key);
         return { updated: Number(changed.changes) > 0 };
       }));
     },

@@ -14,6 +14,7 @@ import type { StoreKey, WriteStore } from "../src/index.ts";
 import { createPostgresStore } from "../src/stores/postgres.ts";
 import { buildRedisStoreKey, createRedisStore, ioRedisClient, nodeRedisClient } from "../src/stores/redis.ts";
 import { verifyWriteSafetyStore } from "../src/testing.ts";
+import { checkOperatorPagination, checkStaleRevision } from "./operator-vectors.ts";
 
 const PG_URL = process.env["MCP_WRITES_POSTGRES_URL"];
 const REDIS_URL = process.env["MCP_WRITES_REDIS_URL"];
@@ -191,8 +192,6 @@ test.skipIf(!PG_URL)("Postgres request resolver and forced RLS isolate tenant re
   const releaseKey = { ...completeKey, idempotencyKey: "release" };
   const inputHash = await canonicalHash(binding);
   const receipt = { kind: "write_receipt", version: 1, value: "shipped" };
-  const complete = { ...completeKey, inputHash, action: "complete" as const, receipt, nowMs: 200 };
-  const release = { ...releaseKey, inputHash, action: "release" as const, nowMs: 200 };
   const executeB = () => guard.execute({
     ...binding, idempotencyKey: completeKey.idempotencyKey,
     handler: () => assert.fail("the handler must never run while checking replay"),
@@ -234,6 +233,11 @@ test.skipIf(!PG_URL)("Postgres request resolver and forced RLS isolate tenant re
       assert.equal((await store.complete({ ...releaseKey, claimToken: "marker", receipt: null,
         replayUnavailable: true, ttlMs: 1_000, nowMs: 120 })).updated, true);
     });
+    const [expired, unavailable] = await admin.listStuck({ scope: "tenant_b", nowMs: 200 });
+    assert.ok(expired);
+    assert.ok(unavailable);
+    const complete = { ...completeKey, inputHash, revision: expired.revision, action: "complete" as const, receipt, nowMs: 200 };
+    const release = { ...releaseKey, inputHash, revision: unavailable.revision, action: "release" as const, nowMs: 200 };
     await asTenant("tenant_a", async () => {
       assert.equal((await store.claim({ ...completeKey, scope: "tenant_a", inputHash,
         claimToken: "tenant-a", leaseMs: 50, nowMs: 100 })).outcome, "claimed");
@@ -271,6 +275,36 @@ test.skipIf(!PG_URL)("Postgres request resolver and forced RLS isolate tenant re
   } finally {
     try {
       await pool.query(`DROP TABLE IF EXISTS ${table}; DROP ROLE IF EXISTS ${role}`);
+    } finally {
+      await pool.end();
+    }
+  }
+});
+
+test.skipIf(!PG_URL)("Postgres reconciles revisions and pages keys across separate same-named schema tables", async () => {
+  assert.ok(PG_URL);
+  const pool = new Pool({ connectionString: PG_URL });
+  const suffix = randomUUID().replaceAll("-", "");
+  const schemas = [`ts_a_${suffix}`, `ts_b_${suffix}`] as const;
+  const [first, second] = schemas.map((schemaName) => createPostgresStore({ client: pool, schemaName, tableName: "receipts" }));
+  assert.ok(first);
+  assert.ok(second);
+  try {
+    for (const schema of schemas) await pool.query(`CREATE SCHEMA ${schema}`);
+    await first.init();
+    await second.init();
+    await checkStaleRevision(first);
+    assert.deepEqual(await second.listStuck({ nowMs: 200 }), []);
+    await checkOperatorPagination(second);
+    assert.deepEqual(await first.listStuck({ nowMs: 200 }), []);
+    for (const schema of schemas) {
+      const indexes = await pool.query("SELECT indexname FROM pg_indexes WHERE schemaname = $1 ORDER BY indexname", [schema]);
+      assert.deepEqual(indexes.rows.map((row: { indexname: string }) => row.indexname),
+        ["expiry_receipts", "receipts_pkey", "retention_receipts"]);
+    }
+  } finally {
+    try {
+      for (const schema of schemas) await pool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     } finally {
       await pool.end();
     }

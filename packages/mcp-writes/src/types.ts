@@ -77,6 +77,10 @@ export interface StuckWriteRecord extends StoreKey {
   reason: StuckReason;
   inputHash: string;
   createdAtMs: number;
+  /** Opaque revision of this attempt and its state. Pass it back to reconcile. */
+  revision: string;
+  /** Opaque position of this row. Pass the last row's cursor to listStuck. */
+  cursor: string;
   leaseExpiresAtMs?: number;
   completedAtMs?: number;
 }
@@ -86,11 +90,13 @@ export interface ListStuckOptions {
   operation?: string | undefined;
   nowMs?: number | undefined;
   limit?: number | undefined;
+  cursor?: string | undefined;
 }
 
 export interface ReconcileCompleteInput extends StoreKey {
   action: "complete";
   inputHash: string;
+  revision: string;
   receipt: unknown;
   ttlMs?: number | undefined;
   spentKeyRetentionMs?: number | undefined;
@@ -100,6 +106,7 @@ export interface ReconcileCompleteInput extends StoreKey {
 export interface ReconcileReleaseInput extends StoreKey {
   action: "release";
   inputHash: string;
+  revision: string;
   nowMs?: number | undefined;
 }
 

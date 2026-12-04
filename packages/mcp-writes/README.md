@@ -102,11 +102,11 @@ See the [refund example](https://github.com/stackdeckhq/mcp-writes/blob/main/exa
 
 Pass `bindingContext` to `guard.execute` or `canonicalHash` to include trusted JSON context in the input hash. Omitted context and `undefined` keep the original hash. JSON `null` binds a distinct value. The same key and input with changed context returns `conflict`.
 
-Pass an optional `onReplay(result, input, ctx)` to `guard.execute` if an access check needs the resolved result. The guard awaits the hook before returning a replay. Throw to block delivery while preserving the receipt.
+Pass an optional `onReplay(result, input, ctx)` to `guard.execute` if an access check needs the resolved result. The guard captures the callback at entry and awaits it before returning a replay. Throw to block delivery while preserving the receipt.
 
-`createPostgresStore({ client })` accepts a static query client or a function that returns a client or a promise of one. For example, pass a function that retrieves an RLS-scoped connection from the current request. The adapter resolves it for each store call. Your application sets up and releases the connection. Run schema initialization separately with a privileged client.
+`createPostgresStore({ client, schemaName })` accepts a static query client or a function that returns a client or a promise of one. For example, pass a function that retrieves an RLS-scoped connection from the current request. The adapter resolves it for each store call. Your application sets up and releases the connection. Set the optional `schemaName` to target an existing schema explicitly. Run schema initialization separately with a privileged client.
 
-On memory, SQLite, and PostgreSQL, call `store.listStuck({ scope, operation, limit })` to see expired leases and unavailable receipts. After confirming the outcome, pass the key and `inputHash` to `store.reconcile` with `action: "complete"` and a JSON receipt, or `action: "release"` if the effect never occurred and the previous worker cannot still perform it. Read `updated` on the result. Redis reconciliation is application-managed. See the [operator contract](../../SPEC.md#7-operator-reconciliation).
+On memory, SQLite, and PostgreSQL, call `store.listStuck({ scope, operation, limit })` to see expired leases and unavailable receipts. Pass the last record's `cursor` with the same filters to get the next page. After confirming the outcome, pass the listed key, `inputHash`, and `revision` to `store.reconcile`. Use `action: "complete"` with a JSON receipt or `action: "release"` if the effect never occurred and the previous worker can no longer perform it. If `updated` is false, fetch the current state before making another decision. Custom `SqliteDatabaseLike` adapters must implement `all(...params)` on prepared statements. Redis reconciliation is application-managed. See the [operator contract](../../SPEC.md#7-operator-reconciliation).
 
 ## License
 

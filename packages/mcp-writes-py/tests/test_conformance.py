@@ -30,6 +30,8 @@ def binding_options(item: dict[str, Any]) -> dict[str, Any]:
 
 from stackdeck_mcp_writes import (  # noqa: E402
     MemoryStore,
+    PostgresStore,
+    ReconcilableWriteStore,
     SqliteStore,
     WriteGuard,
     WriteSafetyError,
@@ -38,6 +40,76 @@ from stackdeck_mcp_writes import (  # noqa: E402
     canonical_json,
     safe_write_tool,
 )
+
+
+def check_stale_revision(case: unittest.TestCase, store: ReconcilableWriteStore) -> None:
+    vectors = load_fixture("operator-replay.json")
+    vector = vectors["staleRevision"]
+    scope_and_operation = dict(scope=vector["scope"], operation=vector["operation"])
+    key = dict(**scope_and_operation, idempotency_key=vector["idempotencyKey"], input_hash=vector["inputHash"])
+    claim = dict(**key, now_ms=vector["createdAtMs"], lease_ms=vector["leaseMs"])
+    query = dict(**scope_and_operation, now_ms=claim["now_ms"] + claim["lease_ms"])
+    owner_a, owner_b = vector["claimTokens"]
+    case.assertEqual(store.claim(**claim, claim_token=owner_a).outcome, "claimed")
+    first, = store.list_stuck(**query)
+    case.assertEqual(store.list_stuck(**query), [first])
+    case.assertTrue(store.reconcile(**key, action="release", revision=first.revision, now_ms=query["now_ms"]))
+    case.assertEqual(store.claim(**claim, claim_token=owner_b).outcome, "claimed")
+    new_attempt, = store.list_stuck(**query)
+    stale = dict(**key, revision=first.revision, now_ms=query["now_ms"])
+    case.assertEqual([store.reconcile(**stale, action="release"),
+                      store.reconcile(**stale, action="complete", receipt=None)], vector["expectedStaleUpdates"])
+    case.assertNotEqual(new_attempt.revision, first.revision)
+    case.assertNotIn(owner_a, repr(first))
+    case.assertNotIn(owner_b, repr(new_attempt))
+    case.assertEqual(store.list_stuck(**query), [new_attempt])
+
+    fields = {"nowMs": "now_ms", "ttlMs": "ttl_ms", "spentKeyRetentionMs": "spent_key_retention_ms"}
+    for invalid in vectors["invalidReconcile"]:
+        supplied = dict(key, now_ms=query["now_ms"])
+        if not invalid.get("omitRevision"):
+            supplied["revision"] = new_attempt.revision
+        supplied.update((fields.get(field, field), value) for field, value in invalid.items()
+                        if field not in ("code", "omitRevision"))
+        with case.assertRaises(WriteSafetyError) as error:
+            store.reconcile(**supplied)
+        case.assertEqual(error.exception.code, invalid["code"])
+        case.assertEqual(store.list_stuck(**query), [new_attempt])
+    case.assertTrue(store.reconcile(**dict(stale, revision=new_attempt.revision), action="complete", receipt=None))
+
+
+def check_operator_pagination(case: unittest.TestCase, store: ReconcilableWriteStore) -> None:
+    vector = load_fixture("operator-replay.json")["pagination"]
+    for scope, operation, key in vector["claims"]:
+        case.assertEqual(store.claim(scope=scope, operation=operation, idempotency_key=key, input_hash="page",
+                                     claim_token="owner", now_ms=vector["createdAtMs"], lease_ms=vector["leaseMs"]).outcome,
+                         "claimed")
+    query = dict(now_ms=vector["createdAtMs"] + vector["leaseMs"], limit=vector["limit"])
+    cursor = None
+    for expected in vector["expectedPages"]:
+        page = store.list_stuck(**query, cursor=cursor)
+        case.assertEqual([[row.scope, row.operation, row.idempotency_key] for row in page], expected)
+        cursor = page[-1].cursor
+        case.assertTrue(cursor)
+    case.assertEqual(store.list_stuck(**query, cursor=cursor), [])
+    for invalid in vector["invalidCursors"]:
+        with case.assertRaises(WriteSafetyError) as error:
+            store.list_stuck(**query, cursor=invalid)
+        case.assertEqual(error.exception.code, "validation")
+
+    bulk = vector["bulk"]
+    filters = dict(scope=bulk["scope"], operation=bulk["operation"])
+    keys = [f"{index:04d}" for index in range(bulk["count"])]
+    for key in reversed(keys):
+        case.assertEqual(store.claim(**filters, idempotency_key=key, input_hash="page", claim_token="owner",
+                                     now_ms=vector["createdAtMs"], lease_ms=vector["leaseMs"]).outcome, "claimed")
+    limit = bulk["limit"]
+    query = dict(**filters, now_ms=query["now_ms"], limit=limit)
+    first_page = store.list_stuck(**query)
+    case.assertEqual([row.idempotency_key for row in first_page], keys[:limit])
+    last_page = store.list_stuck(**query, cursor=first_page[-1].cursor)
+    case.assertEqual([row.idempotency_key for row in last_page], keys[limit:])
+    case.assertEqual(store.list_stuck(**query, cursor=last_page[-1].cursor), [])
 
 
 class ReplayConformanceTests(unittest.IsolatedAsyncioTestCase):
@@ -86,6 +158,32 @@ class ReplayConformanceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ConformanceTests(unittest.TestCase):
+    def test_operator_revision_and_pagination_vectors(self) -> None:
+        sqlite = SqliteStore(":memory:")
+        self.addCleanup(sqlite.close)
+        sqlite.init()
+        for store in (MemoryStore(), sqlite):
+            with self.subTest(store=type(store).__name__):
+                check_stale_revision(self, store)
+                check_operator_pagination(self, store)
+
+    def test_postgres_schema_name(self) -> None:
+        queries: list[str] = []
+
+        def query(sql, _params):
+            queries.append(sql)
+            return []
+
+        store = PostgresStore(query, table_name="receipts", schema_name="dotlet")
+        store.init()
+        store.list_stuck()
+        self.assertIn('CREATE TABLE IF NOT EXISTS "dotlet"."receipts"', queries[0])
+        self.assertIn('CREATE INDEX IF NOT EXISTS retention_receipts ON "dotlet"."receipts"', queries[-2])
+        self.assertIn('FROM "dotlet"."receipts"', queries[-1])
+        with self.assertRaises(WriteSafetyError) as error:
+            PostgresStore(query, schema_name="public.injected")
+        self.assertEqual(error.exception.code, "validation")
+
     def test_reconcile_vectors(self) -> None:
         vector = load_fixture("operator-replay.json")["reconcile"]
         key = dict(scope=vector["scope"], operation=vector["operation"])
@@ -105,16 +203,19 @@ class ConformanceTests(unittest.TestCase):
                                        ttl_ms=100, receipt=None, replay_unavailable=True)
 
                 listed = store.list_stuck(**key, now_ms=now)
-                self.assertEqual([asdict(row) for row in listed], [
+                self.assertEqual([{field: value for field, value in asdict(row).items() if field not in ("revision", "cursor")}
+                                  for row in listed], [
                     dict(key, idempotency_key=row["idempotencyKey"], input_hash=row["inputHash"],
                          status=row["status"], reason=row["reason"], created_at_ms=row["createdAtMs"],
                          lease_expires_at_ms=row.get("leaseExpiresAtMs"), completed_at_ms=row.get("completedAtMs"))
                     for row in vector["expectedStuck"]
                 ])
                 self.assertEqual(store.list_stuck(**key, now_ms=now, limit=1), listed[:1])
+                revisions = {row.idempotency_key: row.revision for row in listed}
                 for action in vector["actions"]:
                     self.assertEqual(store.reconcile(**key, idempotency_key=action["idempotencyKey"],
                                                      input_hash=action["inputHash"], action=action["action"], now_ms=now,
+                                                     revision=revisions.get(action["idempotencyKey"], listed[0].revision),
                                                      **({"receipt": action["receipt"]} if "receipt" in action else {})),
                                      action["updated"])
                 self.assertEqual(store.list_stuck(**key, now_ms=now), [])

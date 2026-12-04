@@ -129,7 +129,7 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
     async execute<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>>(
       options: ExecuteWriteOptions<I, R, P, Receipt>,
     ): Promise<WriteOutcome<R, P, Receipt>> {
-      const { operation, intent, preview, handler, authorize, approval, projectReceipt, resolveReceipt } = options;
+      const { operation, intent, preview, handler, authorize, approval, projectReceipt, resolveReceipt, onReplay } = options;
       const scope = options.scope ?? DEFAULT_SCOPE;
       assertNonEmptyString(operation, "operation");
       assertNonEmptyString(scope, "scope");
@@ -216,9 +216,7 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
         } else {
           throw replayUnavailable();
         }
-        if (options.onReplay) {
-          await options.onReplay(result, input, context);
-        }
+        await onReplay?.(result, input, context);
         return { ok: true, dryRun: false, replay: true, result, receipt, correlationId, inputHash };
       }
       if (claim.tookOverExpiredLease) throw outcomeUnknown("lease_expired");

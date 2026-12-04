@@ -11,8 +11,30 @@ import {
 import { createMemoryStore } from "../src/stores/memory.ts";
 import { createPostgresStore, type PostgresQueryClient } from "../src/stores/postgres.ts";
 import { createSqliteStore } from "../src/stores/sqlite.ts";
+import { checkOperatorPagination, checkStaleRevision } from "./operator-vectors.ts";
 
 describe("bindingContext and onReplay hooks", () => {
+  test("captures the replay callback before awaiting authorization", async () => {
+    const guard = createWriteGuard({ store: createMemoryStore(), clock: () => 1_000 });
+    const request = {
+      scope: "tenant", operation: "ship", idempotencyKey: "capture", input: {},
+      handler: () => ({ shipment: 1 }),
+    };
+    await guard.execute(request);
+    const options = {
+      ...request,
+      authorize: async () => {
+        await Promise.resolve();
+        options.onReplay = undefined;
+        return true;
+      },
+      onReplay: (() => {
+        throw new WriteSafetyError("forbidden", "Access revoked.");
+      }) as (() => void) | undefined,
+    };
+    await assert.rejects(() => guard.execute(options), { code: "forbidden" });
+  });
+
   test("bindingContext folds extra context into inputHash without splitting key namespace", async () => {
     const store = createMemoryStore();
     const guard = createWriteGuard({ store, clock: () => 1_000 });
@@ -144,14 +166,16 @@ async function runReconcileContract(store: ReconcilableWriteStore): Promise<void
   assert.equal("claimToken" in (firstStuck as unknown as Record<string, unknown>), false);
 
   // Refuses reconciling a live claim or a wrong inputHash.
-  assert.equal((await store.reconcile({ ...liveKey, action: "release", inputHash: "h-live", nowMs: 1_200 })).updated, false);
-  assert.equal((await store.reconcile({ ...expiredKey, action: "release", inputHash: "wrong-hash", nowMs: 1_200 })).updated, false);
+  const revision = firstStuck.revision;
+  assert.equal((await store.reconcile({ ...liveKey, action: "release", inputHash: "h-live", revision, nowMs: 1_200 })).updated, false);
+  assert.equal((await store.reconcile({ ...expiredKey, action: "release", inputHash: "wrong-hash", revision, nowMs: 1_200 })).updated, false);
 
   // Reconcile expiredKey to completed receipt, then verify old worker cannot complete it and replays work.
   const completed = await store.reconcile({
     ...expiredKey,
     action: "complete",
     inputHash: "h-exp",
+    revision,
     receipt: { kind: "write_receipt", version: 1, value: { refundId: "re_verified" } },
     nowMs: 1_200,
     ttlMs: 1_000,
@@ -163,16 +187,24 @@ async function runReconcileContract(store: ReconcilableWriteStore): Promise<void
     false,
   );
   // Already-replayable succeeded receipt cannot be reconciled again.
-  assert.equal((await store.reconcile({ ...expiredKey, action: "release", inputHash: "h-exp", nowMs: 1_250 })).updated, false);
+  assert.equal((await store.reconcile({ ...expiredKey, action: "release", inputHash: "h-exp", revision, nowMs: 1_250 })).updated, false);
 
   // Reconcile replay_unavailable via release so a fresh claim succeeds.
-  const released = await store.reconcile({ ...unavailKey, action: "release", inputHash: "h-unavail", nowMs: 1_200 });
+  const released = await store.reconcile({ ...unavailKey, action: "release", inputHash: "h-unavail", revision: secondStuck.revision, nowMs: 1_200 });
   assert.equal(released.updated, true);
   const reclaimed = await store.claim({ ...unavailKey, inputHash: "h-unavail", claimToken: "c-fresh", nowMs: 1_250, leaseMs: 500 });
   assert.equal(reclaimed.outcome, "claimed");
 }
 
 describe("operator listStuck and reconcile", () => {
+  test("rejects the second operator's stale revision", async () => {
+    await checkStaleRevision(createMemoryStore());
+  });
+
+  test("pages same-millisecond ties by the full key", async () => {
+    await checkOperatorPagination(createMemoryStore());
+  });
+
   test("MemoryWriteStore implements listStuck and reconcile safely", async () => {
     await runReconcileContract(createMemoryStore());
   });
@@ -183,6 +215,18 @@ describe("operator listStuck and reconcile", () => {
       const store = createSqliteStore({ db });
       store.init();
       await runReconcileContract(store);
+      await checkStaleRevision(store);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("SQLite pages same-millisecond ties by the full key", async () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      const store = createSqliteStore({ db });
+      store.init();
+      await checkOperatorPagination(store);
     } finally {
       db.close();
     }
@@ -205,6 +249,7 @@ describe("operator listStuck and reconcile", () => {
               created_at_ms: "1000",
               completed_at_ms: null,
               lease_expires_at_ms: "1100",
+              claim_token: "private",
             }],
           });
         }
@@ -225,7 +270,9 @@ describe("operator listStuck and reconcile", () => {
 
     const stuck = await store.listStuck({ scope: "ws_1", nowMs: 2_000, limit: 10 });
     assert.equal(stuck.length, 1);
-    assert.equal(stuck[0]?.reason, "lease_expired");
+    const [record] = stuck;
+    assert.ok(record);
+    assert.equal(record.reason, "lease_expired");
 
     activeClient = "client-b";
     const reconciled = await store.reconcile({
@@ -233,10 +280,28 @@ describe("operator listStuck and reconcile", () => {
       operation: "pay.refund",
       idempotencyKey: "k1",
       inputHash: "h1",
+      revision: record.revision,
       action: "release",
       nowMs: 2_000,
     });
     assert.equal(reconciled.updated, true);
     assert.deepEqual(seen.map((entry) => entry.client), ["client-a", "client-b"]);
+  });
+
+  test("Postgres uses the named schema for tables and validates schema identifiers", async () => {
+    const queries: string[] = [];
+    const client: PostgresQueryClient = {
+      query(sql) {
+        queries.push(sql);
+        return Promise.resolve({ rows: [] });
+      },
+    };
+    const store = createPostgresStore({ client, tableName: "receipts", schemaName: "dotlet" });
+    await store.init();
+    await store.listStuck();
+    assert.match(queries[0] ?? "", /CREATE TABLE IF NOT EXISTS "dotlet"\."receipts"/);
+    assert.match(queries[1] ?? "", /CREATE INDEX IF NOT EXISTS retention_receipts ON "dotlet"\."receipts"/);
+    assert.match(queries[2] ?? "", /FROM "dotlet"\."receipts"/);
+    assert.throws(() => createPostgresStore({ client, schemaName: "public.injected" }), { code: "validation" });
   });
 });

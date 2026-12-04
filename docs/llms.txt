@@ -45,9 +45,9 @@ The TypeScript SQLite quick start requires Node 22.13+ for unflagged `node:sqlit
 ## Unreleased v0.2.0
 
 - Direct guards support `bindingContext` (TypeScript) or `binding_context` (Python and Rust). Omission preserves legacy hashes. Explicit JSON null is hashed. A changed context conflicts on the same bound key. Rust exposes `canonical_binding_json_with_context` and `canonical_hash_with_context`.
-- TypeScript and Python direct guards support `onReplay(result, input, ctx)` or `on_replay(result, input, ctx)` after receipt resolution and before returning the result.
-- PostgreSQL accepts a per-store-call client resolver through `createPostgresStore({ client: resolveClient })` or `PostgresStore(client=resolve_client)`. The caller manages tenant settings and connection or transaction lifetime.
-- Memory, SQLite, and PostgreSQL support `listStuck` / `list_stuck` and `reconcile` with `complete` and `release` in TypeScript and Python. Confirm the outcome before reconciling. Redis and Rust leave operator reconciliation to the application.
+- TypeScript and Python direct guards support `onReplay(result, input, ctx)` or `on_replay(result, input, ctx)` after receipt resolution and before returning the result. TypeScript captures the callback at entry.
+- PostgreSQL accepts a per-store-call client resolver through `createPostgresStore({ client: resolveClient })` or `PostgresStore(client=resolve_client)`. The caller manages tenant settings and the lifetime of each request connection. Use `schemaName` or `schema_name` to select an existing schema explicitly.
+- Memory, SQLite, and PostgreSQL support `listStuck` / `list_stuck` in TypeScript and Python. Use the last record's `cursor` to get the next page. Confirm the outcome and pass the listed key, input hash, and `revision` to `reconcile`. Include a JSON receipt for `complete`. Redis and Rust leave operator reconciliation to the application.
 
 ## Key files
 

@@ -95,8 +95,9 @@ const operatorFile = JSON.parse(
       idempotencyKey: string; inputHash: string; createdAtMs: number;
       leaseMs: number; operation?: string; terminalAtMs?: number;
     }[];
-    expectedStuck: Omit<StuckWriteRecord, "scope" | "operation">[];
-    actions: (ReconcileInput & { updated: boolean })[];
+    expectedStuck: Omit<StuckWriteRecord, "scope" | "operation" | "revision" | "cursor">[];
+    actions: ((Omit<Extract<ReconcileInput, { action: "complete" }>, "revision"> |
+      Omit<Extract<ReconcileInput, { action: "release" }>, "revision">) & { updated: boolean })[];
   };
 };
 
@@ -152,10 +153,18 @@ test.each(["memory", "sqlite"])("conformance: operator reconciliation in %s", as
       }
     }
     const listed = await store.listStuck({ ...key, nowMs });
-    assert.deepEqual(listed, vector.expectedStuck.map((row) => ({ ...key, ...row })));
+    assert.deepEqual(listed.map(({ revision, cursor, ...row }) => {
+      assert.match(revision, /^rev1:[0-9a-f]{64}$/);
+      assert.ok(cursor);
+      return row;
+    }), vector.expectedStuck.map((row) => ({ ...key, ...row })));
+    const first = listed[0];
+    assert.ok(first);
+    const revisions = new Map(listed.map((row) => [row.idempotencyKey, row.revision]));
     assert.deepEqual(await store.listStuck({ ...key, nowMs, limit: 1 }), listed.slice(0, 1));
     for (const { updated, ...action } of vector.actions) {
-      assert.equal((await store.reconcile({ ...action, ...key, nowMs })).updated, updated);
+      const revision: string = revisions.get(action.idempotencyKey) ?? first.revision;
+      assert.equal((await store.reconcile({ ...action, ...key, nowMs, revision })).updated, updated);
     }
     assert.deepEqual(await store.listStuck({ ...key, nowMs }), []);
     const expired = { ...key, idempotencyKey: "expired" };

@@ -56,6 +56,8 @@ Set `ExecuteRequest::binding_context` to `Some(JsonValue)` to bind trusted serve
 
 `canonical_binding_json_with_context` and `canonical_hash_with_context` accept `Option<&JsonValue>` and produce the same canonical bytes and hash as TypeScript and Python. The original three-argument helpers still hash without context. Applications own post-resolution access checks and operator reconciliation for their stores.
 
+When upgrading, add `binding_context` to `ExecuteRequest` struct literals or use `ExecuteRequest::new`, which defaults it to `None`. The [operator contract](../../SPEC.md#7-operator-reconciliation) documents revision checks and pagination in the TypeScript and Python adapters.
+
 ## License
 
 MIT. See [LICENSE](https://github.com/stackdeckhq/mcp-writes/blob/main/LICENSE).

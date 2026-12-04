@@ -11,13 +11,14 @@ export interface PostgresStoreOptions {
     /** Static pool/client or a per-request resolver (for example, an RLS-scoped connection). */
     client: PostgresQueryClient | PostgresClientResolver;
     tableName?: string;
+    schemaName?: string;
 }
 export interface PostgresWriteStore extends ReconcilableWriteStore {
     init(): Promise<void>;
     readonly schemaSql: string;
     purgeExpired(beforeMs: number): Promise<number>;
 }
-export declare function postgresSchemaSql(tableName?: string): string;
+export declare function postgresSchemaSql(tableName?: string, schemaName?: string): string;
 export declare const POSTGRES_SCHEMA_SQL: string;
 /** Atomic claims using PostgreSQL row locks under READ COMMITTED. */
 export declare function createPostgresStore(options: PostgresStoreOptions): PostgresWriteStore;

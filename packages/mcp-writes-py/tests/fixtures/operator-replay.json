@@ -10,6 +10,44 @@
     "deniedCode": "forbidden",
     "expectedEvents": ["handler", "project", "resolve", "onReplay", "resolve", "onReplay"]
   },
+  "staleRevision": {
+    "scope": "tenant",
+    "operation": "ship",
+    "idempotencyKey": "stale-review",
+    "inputHash": "same-input",
+    "createdAtMs": 100,
+    "leaseMs": 10,
+    "claimTokens": ["attempt-a", "attempt-b"],
+    "expectedStaleUpdates": [false, false]
+  },
+  "invalidReconcile": [
+    {"action": "typo", "receipt": null, "code": "validation"},
+    {"action": "complete", "code": "validation"},
+    {"action": "release", "omitRevision": true, "code": "validation"},
+    {"action": "release", "revision": "invalid", "code": "validation"},
+    {"action": "release", "nowMs": -1, "code": "validation"},
+    {"action": "complete", "receipt": null, "ttlMs": 0, "code": "validation"},
+    {"action": "complete", "receipt": null, "ttlMs": 200, "spentKeyRetentionMs": 100, "code": "validation"}
+  ],
+  "pagination": {
+    "createdAtMs": 100,
+    "leaseMs": 10,
+    "limit": 2,
+    "claims": [
+      ["b", "ship", "a"],
+      ["a", "ship", "😀"],
+      ["a", "ship", "a"],
+      ["a", "bill", "z"],
+      ["a", "ship", ""]
+    ],
+    "expectedPages": [
+      [["a", "bill", "z"], ["a", "ship", "a"]],
+      [["a", "ship", ""], ["a", "ship", "😀"]],
+      [["b", "ship", "a"]]
+    ],
+    "invalidCursors": ["", "!!!!!", "WzFd", "WzEsMSwiYSIsImIiXQ"],
+    "bulk": {"scope": "bulk", "operation": "ship", "count": 1002, "limit": 1000}
+  },
   "reconcile": {
     "scope": "tenant",
     "operation": "ship",

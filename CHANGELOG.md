@@ -3,10 +3,16 @@
 ## Unreleased (v0.2.0)
 
 - Bind server-controlled JSON context to the canonical input hash in TypeScript, Python, and Rust. Omitted context keeps the original hash. Explicit JSON null is included, and changed context conflicts on a bound key.
-- Add `onReplay` and `on_replay` on direct guards. These hooks can reject a resolved replay while preserving the stored receipt.
-- Resolve a PostgreSQL client per store call in TypeScript and Python. Applications can provide a tenant-scoped connection.
-- List and reconcile expired leases and unavailable receipt markers on TypeScript and Python memory, SQLite, and PostgreSQL stores.
-- Add shared hash, replay, and reconciliation cases. Live PostgreSQL and Redis tests verify TypeScript and Python cross-replay in both directions. Live PostgreSQL tests exercise restricted tenant access under forced row-level security.
+- Add `onReplay` and `on_replay` on direct guards. These hooks can reject a resolved replay while preserving the stored receipt. TypeScript captures the callback when `execute` starts.
+- Resolve a PostgreSQL client per store call in TypeScript and Python. Python request connections operate independently so one request waiting on a database lock cannot block the other request from completing. Set `schemaName` or `schema_name` to target a specific PostgreSQL schema.
+- List and reconcile expired leases and unavailable receipt markers on TypeScript and Python memory, SQLite, and PostgreSQL stores. Pass the row's `revision` to reconcile only the attempt you reviewed. Use the last row's `cursor` to page through results in creation and key order. PostgreSQL and SQLite use the existing table columns.
+- Reconcile rejects unsupported actions, missing or malformed revisions, missing completion receipts, and invalid timing values with `validation`.
+- Add shared hash, replay, reconciliation, and pagination cases. Live PostgreSQL tests cover forced row-level security, concurrent request connections, and same-named tables in separate schemas. Live PostgreSQL and Redis tests verify TypeScript and Python cross-replay in both directions.
+
+### Upgrading from 0.1.0
+
+- Add `binding_context` to Rust `ExecuteRequest` struct literals. Prefer `ExecuteRequest::new`, which defaults it to `None`.
+- Custom TypeScript `SqliteDatabase` adapters typed as `SqliteDatabaseLike` must implement `all(...params)` on prepared statements to support `listStuck`.
 
 ## 0.1.0 (2026-12-04)
 - Initial `SPEC.md` wire contract and state machine with canonical SHA-256 input binding, authorization hooks, dry-run previews, lease ownership, scoped provider idempotency keys, fail-closed `outcome_unknown` handling, explicit pre-effect release (`PreEffectError` / `HandlerError::BeforeEffect`), and replayable write receipts.

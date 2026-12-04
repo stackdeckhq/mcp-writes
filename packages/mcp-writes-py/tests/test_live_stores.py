@@ -6,6 +6,7 @@ import time
 import unittest
 import uuid
 from asyncio import run
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from stackdeck_mcp_writes import PostgresStore, RedisStore, WriteGuard, WriteSafetyError, build_redis_store_key, canonical_hash
+from test_conformance import check_operator_pagination, check_stale_revision
 
 PG_URL = os.environ.get("MCP_WRITES_POSTGRES_URL")
 REDIS_URL = os.environ.get("MCP_WRITES_REDIS_URL")
@@ -68,6 +70,70 @@ class LivePythonStores(unittest.TestCase):
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
 
     @unittest.skipUnless(PG_URL, "PostgreSQL URL is required.")
+    def test_postgres_operator_vectors_and_schema_isolation(self):
+        import psycopg
+
+        suffix = uuid.uuid4().hex
+        schemas = (f"py_a_{suffix}", f"py_b_{suffix}")
+        with psycopg.connect(PG_URL, autocommit=True) as conn:
+            try:
+                for schema in schemas:
+                    conn.execute(f"CREATE SCHEMA {schema}")
+                first, second = (PostgresStore(conn, table_name="receipts", schema_name=schema) for schema in schemas)
+                first.init()
+                second.init()
+                check_stale_revision(self, first)
+                self.assertEqual(second.list_stuck(now_ms=200), [])
+                check_operator_pagination(self, second)
+                self.assertEqual(first.list_stuck(now_ms=200), [])
+                for schema in schemas:
+                    indexes = conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s ORDER BY indexname",
+                                           (schema,)).fetchall()
+                    self.assertEqual(indexes, [("expiry_receipts",), ("receipts_pkey",), ("retention_receipts",)])
+            finally:
+                for schema in schemas:
+                    conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+    @unittest.skipUnless(PG_URL, "PostgreSQL URL is required.")
+    def test_postgres_request_connections_do_not_share_a_lock(self):
+        import psycopg
+
+        table = "py_race_" + uuid.uuid4().hex
+        request_connection = ContextVar("request_connection")
+        store = PostgresStore(client=request_connection.get, table_name=table)
+        key = dict(scope="tenant", operation="ship", idempotency_key="race")
+
+        with psycopg.connect(PG_URL, autocommit=True) as admin:
+            PostgresStore(admin, table_name=table).init()
+            try:
+                with psycopg.connect(PG_URL) as owner, psycopg.connect(PG_URL) as contender, ThreadPoolExecutor(1) as pool:
+                    request_connection.set(owner)
+                    self.assertEqual(store.claim(**key, input_hash="same", claim_token="owner",
+                                                 lease_ms=100, now_ms=100).outcome, "claimed")
+                    contender.execute("SET LOCAL statement_timeout = '5s'")
+
+                    def compete():
+                        request_connection.set(contender)
+                        return store.claim(**key, input_hash="same", claim_token="contender",
+                                           lease_ms=100, now_ms=110)
+
+                    waiting = pool.submit(compete)
+                    end = time.monotonic() + 3
+                    while time.monotonic() < end:
+                        blockers, = admin.execute("SELECT pg_blocking_pids(%s)", (contender.info.backend_pid,)).fetchone()
+                        if owner.info.backend_pid in blockers:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        self.fail("Postgres never reported the contender waiting on the owner's transaction.")
+                    self.assertTrue(store.complete(**key, claim_token="owner", receipt="shipped", ttl_ms=100, now_ms=105))
+                    owner.commit()
+                    result = waiting.result(timeout=5)
+                    self.assertEqual((result.outcome, result.record["receipt"]), ("existing", "shipped"))
+            finally:
+                admin.execute(f"DROP TABLE IF EXISTS {table}")
+
+    @unittest.skipUnless(PG_URL, "PostgreSQL URL is required.")
     def test_postgres_request_resolver_and_forced_rls(self):
         import psycopg
 
@@ -83,8 +149,6 @@ class LivePythonStores(unittest.TestCase):
         input_value = {"id": 7}
         input_hash = canonical_hash("ship", "tenant_b", input_value, binding_context=binding_context)
         receipt = dict(kind="write_receipt", version=1, value="shipped")
-        complete = dict(key, input_hash=input_hash, action="complete", receipt=receipt, now_ms=200)
-        release = dict(release_key, input_hash=input_hash, action="release", now_ms=200)
 
         def unexpected(*_):
             self.fail("the handler must never run while checking replay")
@@ -125,6 +189,10 @@ class LivePythonStores(unittest.TestCase):
                                                  lease_ms=50, now_ms=101).outcome, "claimed")
                     self.assertTrue(store.complete(**release_key, claim_token="marker", receipt=None,
                                                    replay_unavailable=True, ttl_ms=1_000, now_ms=120))
+                    expired, unavailable = store.list_stuck(now_ms=200)
+                    complete = dict(key, input_hash=input_hash, action="complete", receipt=receipt,
+                                    revision=expired.revision, now_ms=200)
+                    release = dict(release_key, input_hash=input_hash, action="release", revision=unavailable.revision, now_ms=200)
 
                 with as_tenant("tenant_a"):
                     self.assertEqual(store.claim(**dict(key, scope="tenant_a"), input_hash=input_hash,

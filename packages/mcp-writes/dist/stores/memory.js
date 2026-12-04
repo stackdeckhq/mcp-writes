@@ -1,6 +1,6 @@
 import { snapshotJson } from "../canonical.js";
-import { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, deadline, retention, timestamp } from "../time.js";
-import { parseStuckLimit } from "./sql-record.js";
+import { deadline, retention, timestamp } from "../time.js";
+import { attemptRevision, compareStuckKeys, parseStuckCursor, parseStuckLimit, stuckCursor, stuckKey, validateReconcile } from "./sql-record.js";
 function makeCompositeKey(key) {
     return JSON.stringify([key.scope, key.operation, key.idempotencyKey]);
 }
@@ -14,6 +14,10 @@ function cloneRecord(value) {
 export function createMemoryStore() {
     const records = new Map();
     const completedTokens = new Map();
+    function revisionFor(composite, record) {
+        const token = record.status === "in_progress" ? record.claimToken : completedTokens.get(composite);
+        return attemptRevision(record, token ?? null);
+    }
     return {
         claim(input) {
             const composite = makeCompositeKey(input);
@@ -119,6 +123,7 @@ export function createMemoryStore() {
         listStuck(options = {}) {
             const now = timestamp(options.nowMs ?? Date.now());
             const limit = parseStuckLimit(options.limit);
+            const after = parseStuckCursor(options.cursor);
             const found = [];
             for (const [composite, record] of records) {
                 const [scope, operation, idempotencyKey] = JSON.parse(composite);
@@ -126,28 +131,32 @@ export function createMemoryStore() {
                     continue;
                 if (options.operation !== undefined && operation !== options.operation)
                     continue;
+                const key = { scope, operation, idempotencyKey, createdAtMs: record.createdAtMs };
+                const position = stuckKey(key);
+                if (after !== undefined && compareStuckKeys(position, after) <= 0)
+                    continue;
                 if (record.status === "in_progress" && record.leaseExpiresAtMs <= now) {
                     found.push({
-                        scope, operation, idempotencyKey,
+                        ...key, revision: revisionFor(composite, record), cursor: stuckCursor(position),
                         status: "in_progress", reason: "lease_expired",
-                        inputHash: record.inputHash, createdAtMs: record.createdAtMs,
+                        inputHash: record.inputHash,
                         leaseExpiresAtMs: record.leaseExpiresAtMs,
                     });
                 }
                 else if (record.status === "succeeded" && record.replayUnavailable) {
                     found.push({
-                        scope, operation, idempotencyKey,
+                        ...key, revision: revisionFor(composite, record), cursor: stuckCursor(position),
                         status: "succeeded", reason: "replay_unavailable",
-                        inputHash: record.inputHash, createdAtMs: record.createdAtMs,
+                        inputHash: record.inputHash,
                         completedAtMs: record.completedAtMs,
                     });
                 }
             }
-            found.sort((a, b) => a.createdAtMs - b.createdAtMs);
+            found.sort((a, b) => compareStuckKeys(stuckKey(a), stuckKey(b)));
             return Promise.resolve(found.slice(0, limit));
         },
         reconcile(input) {
-            const now = timestamp(input.nowMs ?? Date.now());
+            const { now, ttlMs, retainMs } = validateReconcile(input);
             const composite = makeCompositeKey(input);
             const existing = records.get(composite);
             if (!existing || existing.inputHash !== input.inputHash) {
@@ -155,15 +164,13 @@ export function createMemoryStore() {
             }
             const isStuck = (existing.status === "in_progress" && existing.leaseExpiresAtMs <= now) ||
                 (existing.status === "succeeded" && existing.replayUnavailable === true);
-            if (!isStuck)
+            if (!isStuck || revisionFor(composite, existing) !== input.revision)
                 return Promise.resolve({ updated: false });
             if (input.action === "release") {
                 records.delete(composite);
                 completedTokens.delete(composite);
                 return Promise.resolve({ updated: true });
             }
-            const ttlMs = input.ttlMs ?? DEFAULT_TTL_MS;
-            const retainMs = retention(ttlMs, input.spentKeyRetentionMs ?? DEFAULT_SPENT_KEY_RETENTION_MS);
             const expiresAtMs = deadline(now, ttlMs, "ttlMs");
             const retainUntilMs = deadline(now, retainMs, "spentKeyRetentionMs");
             records.set(composite, {

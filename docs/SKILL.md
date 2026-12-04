@@ -38,9 +38,9 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 ## Unreleased v0.2.0
 
 - When a retry must match server-controlled context, use `bindingContext` (TypeScript) or `binding_context` (Python and Rust) on the direct guard. The context changes the hash. Omission keeps the original hash, and explicit null is included. A mismatch returns `conflict`.
-- For access checks that require the resolved replay result, use `onReplay` or `on_replay` on the TypeScript or Python direct guard. Keep the pre-replay `authorize` check.
-- For Postgres row-level security, use `createPostgresStore({ client: resolveClient })` or `PostgresStore(client=resolve_client)`, then resolve the request's tenant-scoped connection. The application sets and clears the verified tenant context. Initialize with a privileged client.
-- Memory, SQLite, and PostgreSQL expose `listStuck` / `list_stuck` and `reconcile` in TypeScript and Python. Authorize the operator and confirm the effect with the provider or database before completing or releasing a stuck key. Redis and Rust use application-managed reconciliation. See the [operator contract](../SPEC.md#7-operator-reconciliation).
+- For access checks that require the resolved replay result, use `onReplay` or `on_replay` on the TypeScript or Python direct guard. TypeScript captures the callback when `execute` starts. Keep the pre-replay `authorize` check.
+- For Postgres row-level security, use `createPostgresStore({ client: resolveClient })` or `PostgresStore(client=resolve_client)` to resolve a request-owned connection. The application sets and clears the verified tenant context. Set `schemaName` or `schema_name` to point the store to an existing schema. Initialize with a privileged client.
+- Memory, SQLite, and PostgreSQL expose `listStuck` / `list_stuck` and `reconcile` in TypeScript and Python. Use the last row's `cursor` to continue listing. Authorize the operator and confirm the effect with the provider or database. Pass the listed key, input hash, and `revision` when completing or releasing a stuck attempt. Supply a JSON receipt for `complete`. Redis and Rust use application-managed reconciliation. See the [operator contract](../SPEC.md#7-operator-reconciliation).
 
 ## First-try API reference and gotchas
 
@@ -49,6 +49,7 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 - Subpath exports: `.`, `/mcp`, `/stores/memory`, `/stores/sqlite`, `/stores/postgres`, `/stores/redis`, `/testing`.
 - `withWriteEnvelope(z, shape)` takes a raw Zod shape `{ amount_cents: z.number() }`, not `z.object({ ... })`.
 - `createWriteGuard({ store })`, `createSqliteStore({ db })` (`store.init()`), `createPostgresStore({ client })` (`await store.init()`), `createRedisStore({ client, keyPrefix })`.
+- Custom `SqliteDatabaseLike` adapters must implement `all(...params)` on prepared statements.
 - `createRedisStore({ client, keyPrefix })` accepts `nodeRedisClient(redis)` (for `node-redis`), `ioRedisClient(redis)` (for `ioredis`), or any `RedisEvalClient` implementing `eval(script, keys, args)`.
 - `dryRun` must be a boolean when provided; non-boolean values fail with `validation` before authorization or store calls.
 - Throw `new PreEffectError(...)` only when the handler failed before attempting any side effect so the guard releases the lock cleanly. Call `await ctx.extendLease()` during long writes.

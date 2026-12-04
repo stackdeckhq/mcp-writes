@@ -219,7 +219,9 @@ See the [specification](SPEC.md), [agent retry rules](docs/agents.md), [llms.txt
 
 Direct guards can bind extra server-controlled JSON context to the input hash in TypeScript, Python, and Rust. Omit the context to keep the original hash. Explicit JSON `null` is a binding value. Changing context on a spent key returns `conflict`.
 
-TypeScript and Python add a replay hook for access checks that need the resolved result. PostgreSQL stores can resolve a request's database connection at call time, including a connection configured for tenant row-level security. Memory, SQLite, and PostgreSQL stores can list and reconcile stuck writes. See the [TypeScript guide](packages/mcp-writes/README.md), [Python guide](packages/mcp-writes-py/README.md), and [Rust guide](packages/mcp-writes-rs/README.md).
+TypeScript and Python add a replay hook for access checks that need the resolved result. TypeScript captures the hook when `execute` starts. PostgreSQL stores can resolve a tenant-scoped request connection at call time. Python request connections can run concurrently. Set `schemaName` in TypeScript or `schema_name` in Python to select a PostgreSQL schema explicitly.
+
+Memory, SQLite, and PostgreSQL stores can list and reconcile stuck writes. Use the last record's `cursor` to fetch the next page. Pass the record's `revision` along with its key and input hash so an older operator decision cannot change a later attempt. See the [TypeScript guide](packages/mcp-writes/README.md), [Python guide](packages/mcp-writes-py/README.md), [Rust guide](packages/mcp-writes-rs/README.md), and [upgrade notes](CHANGELOG.md#upgrading-from-010).
 
 ## Concurrency stress and overhead
 
