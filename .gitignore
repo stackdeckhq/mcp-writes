@@ -1,0 +1,11 @@
+node_modules/
+dist/
+!packages/mcp-writes/dist/
+coverage/
+.venv/
+__pycache__/
+*.pyc
+target/
+.DS_Store
+*.log
+output/

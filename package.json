@@ -1,0 +1,29 @@
+{
+  "name": "mcp-writes-workspace",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@10.34.5",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint . --max-warnings=0",
+    "test:ts": "pnpm --dir packages/mcp-writes test",
+    "test:py": "python3 -B -m unittest discover -s packages/mcp-writes-py/tests -v",
+    "test:rs": "cargo test --manifest-path packages/mcp-writes-rs/Cargo.toml --offline && cargo clippy --manifest-path packages/mcp-writes-rs/Cargo.toml --offline --all-targets -- -D warnings",
+    "test": "pnpm test:ts && pnpm test:py && pnpm test:rs",
+    "examples": "node examples/refund-tool/demo.ts && node examples/db-write-tool/demo.ts && python3 -B examples/refund-tool-py/demo.py",
+    "bench": "node packages/mcp-writes/benchmarks/stress.ts",
+    "build": "pnpm --dir packages/mcp-writes build",
+    "check:dist": "test -z \"$(git ls-files --others --exclude-standard -- packages/mcp-writes/dist)\" && pnpm build && node packages/mcp-writes/tests/dist-smoke.mjs && test -z \"$(git status --porcelain --untracked-files=all -- packages/mcp-writes/dist)\"",
+    "gate": "pnpm typecheck && pnpm lint && pnpm test && pnpm examples && pnpm check:dist"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "24.19.2",
+    "eslint": "10.15.0",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0"
+  }
+}

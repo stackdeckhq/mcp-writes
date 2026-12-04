@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  typescript:
+    name: TypeScript (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [22, 24]
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: mcp_writes_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:8-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10.34.5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - uses: astral-sh/setup-uv@v7
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck && pnpm lint && pnpm examples
+      - name: Verify generated distribution, including untracked files
+        run: pnpm check:dist
+      - name: Real MCP and cross-language store integration
+        env:
+          MCP_WRITES_POSTGRES_URL: postgresql://postgres:mcp_writes_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+          MCP_WRITES_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+          MCP_WRITES_REQUIRE_FASTMCP: "1"
+        run: |
+          uv run --python 3.12 --with 'fastmcp==4.2.6' --with 'psycopg[binary]==3.3.6' --with 'redis==7.4.0' sh -c '
+            export MCP_WRITES_PYTHON="$(command -v python)"
+            pnpm test:ts && pnpm test:py
+          '
+      - name: Official Python MCP SDK 1.x integration
+        env:
+          MCP_WRITES_REQUIRE_OFFICIAL_MCP: "1"
+        run: uv run --python 3.12 --with 'mcp==1.30.0' python -B -m unittest discover -s packages/mcp-writes-py/tests -p 'test_fastmcp.py' -v
+      - name: Verify Python sdist tests run outside monorepo
+        run: |
+          uv build --sdist --out-dir /tmp/mcp-writes-dist packages/mcp-writes-py
+          mkdir -p /tmp/mcp-writes-sdist
+          tar -xzf /tmp/mcp-writes-dist/stackdeck_mcp_writes-*.tar.gz -C /tmp/mcp-writes-sdist --strip-components=1
+          PYTHONPATH=/tmp/mcp-writes-sdist/src python3 -B -m unittest discover -s /tmp/mcp-writes-sdist/tests -v
+
+  python:
+    name: Python (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python3 -B -m unittest discover -s packages/mcp-writes-py/tests -v
+
+  rust:
+    name: Rust (stable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test --manifest-path packages/mcp-writes-rs/Cargo.toml --offline
+      - run: cargo clippy --manifest-path packages/mcp-writes-rs/Cargo.toml --offline --all-targets -- -D warnings
+
+  rust-windows:
+    name: Rust Windows claim ownership
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path packages/mcp-writes-rs/Cargo.toml --offline --test guard_failures separate_processes_have_independent_claim_tokens

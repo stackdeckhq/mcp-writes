@@ -1,0 +1,21 @@
+[package]
+name = "stackdeck-mcp-writes"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Safe writes for MCP servers: idempotency keys, conflict checks, in-flight locks, dry-run previews, and write receipts. Zero dependencies."
+license = "MIT"
+authors = ["StackDeck"]
+homepage = "https://stackdeck.dev/mcp-writes"
+repository = "https://github.com/stackdeckhq/mcp-writes"
+readme = "README.md"
+keywords = ["mcp", "idempotency", "write-safety", "ai-agents", "stackdeck"]
+categories = ["network-programming", "web-programming", "development-tools"]
+include = [
+    "src/**/*",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
+
+[dependencies]

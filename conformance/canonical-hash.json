@@ -1,0 +1,79 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "ecmascript_number_boundaries",
+      "operation": "numbers",
+      "scope": "test",
+      "input": [0.000001, 1e-7, 1e21, -0.0, 9007199254740991, -9007199254740991, 9223372036854776000, 1234567890123456.25, -1234567890123456.25],
+      "expectedCanonicalJson": "{\"input\":[0.000001,1e-7,1e+21,0,9007199254740991,-9007199254740991,9223372036854776000,1234567890123456.2,-1234567890123456.2],\"operation\":\"numbers\",\"scope\":\"test\",\"version\":1}",
+      "expectedSha256": "3ddc840c77791917dad693468c370643c47f8c50f876142391a5a5c3925422c3"
+    },
+    {
+      "name": "simple_sorted",
+      "operation": "invoices.refund",
+      "scope": "ws_1",
+      "input": {
+        "invoice_id": "inv_1",
+        "amount": 500
+      },
+      "expectedCanonicalJson": "{\"input\":{\"amount\":500,\"invoice_id\":\"inv_1\"},\"operation\":\"invoices.refund\",\"scope\":\"ws_1\",\"version\":1}",
+      "expectedSha256": "72bac1ef10c25c613875dcce254fe51d9a6032c00fafe549d511cdf252ea0f48"
+    },
+    {
+      "name": "key_order_independent",
+      "operation": "invoices.refund",
+      "scope": "ws_1",
+      "input": {
+        "amount": 500,
+        "invoice_id": "inv_1"
+      },
+      "expectedCanonicalJson": "{\"input\":{\"amount\":500,\"invoice_id\":\"inv_1\"},\"operation\":\"invoices.refund\",\"scope\":\"ws_1\",\"version\":1}",
+      "expectedSha256": "72bac1ef10c25c613875dcce254fe51d9a6032c00fafe549d511cdf252ea0f48"
+    },
+    {
+      "name": "nested_and_array",
+      "operation": "tasks.bulk",
+      "scope": "ws_2",
+      "input": {
+        "items": [
+          {
+            "b": 2,
+            "a": 1
+          },
+          {
+            "z": null,
+            "m": true
+          }
+        ],
+        "flag": false
+      },
+      "expectedCanonicalJson": "{\"input\":{\"flag\":false,\"items\":[{\"a\":1,\"b\":2},{\"m\":true,\"z\":null}]},\"operation\":\"tasks.bulk\",\"scope\":\"ws_2\",\"version\":1}",
+      "expectedSha256": "65351cd37190b893b9763ef96e48eedd2ff659a1ec795ce9b8d808084ff2b6fe"
+    },
+    {
+      "name": "unicode_codepoint_order",
+      "operation": "notes.create",
+      "scope": "default",
+      "input": {
+        "Ａ": "bmp_high",
+        "😀": "emoji_astral",
+        "a": "ascii"
+      },
+      "expectedCanonicalJson": "{\"input\":{\"a\":\"ascii\",\"Ａ\":\"bmp_high\",\"😀\":\"emoji_astral\"},\"operation\":\"notes.create\",\"scope\":\"default\",\"version\":1}",
+      "expectedSha256": "4c6fbac13051d3b4e491448b40551889bcba5c194e441f11cf3202798134f1a8"
+    },
+    {
+      "name": "escapes_and_empty",
+      "operation": "messages.send",
+      "scope": "tenant_9",
+      "input": {
+        "text": "line1\n\"quoted\"\t\\slash",
+        "meta": {},
+        "tags": []
+      },
+      "expectedCanonicalJson": "{\"input\":{\"meta\":{},\"tags\":[],\"text\":\"line1\\n\\\"quoted\\\"\\t\\\\slash\"},\"operation\":\"messages.send\",\"scope\":\"tenant_9\",\"version\":1}",
+      "expectedSha256": "bfa68c12b41ab1ce116972a66e3b1de5cf98a5da3c6ca6b95f3c1e9c279e3052"
+    }
+  ]
+}

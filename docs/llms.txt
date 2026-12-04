@@ -1,0 +1,49 @@
+# StackDeck MCP Writes
+
+> Idempotency, input conflict checks, lease ownership, dry-run previews, and write receipts for Model Context Protocol servers. Zero runtime dependencies across TypeScript, Python, and Rust.
+
+## Language support
+
+| Capability | TypeScript | Python | Rust |
+| --- | --- | --- | --- |
+| Minimum runtime | Node 22 | Python 3.10 | Rust 1.80 on Unix or Windows |
+| Guard, canonical SHA-256, dry-run, and default JSON receipts | Yes | Yes | Yes |
+| Authorization, provider idempotency key, and lease extension | Yes | Yes | Yes |
+| Project and resolve compact receipts | Yes | Yes | Default receipts only |
+| Human approval hooks | Yes | Yes | Application-managed |
+| MCP adapter | MCP SDK with Zod | FastMCP, sync and async tools | Application-managed |
+| Memory store | Included | Included | Included |
+| SQLite and PostgreSQL stores | Included | Included | SQL schema constants |
+| Redis store | Included | Included | Lua script and key encoding helpers |
+| Runtime package dependencies | Zero | Zero | Zero |
+
+TypeScript uses `@stackdeck/mcp-writes`. Python and Rust use `stackdeck-mcp-writes` on their respective registries.
+
+The TypeScript SQLite quick start requires Node 22.13+ for unflagged `node:sqlite` support.
+
+## Exact package entrypoints
+
+- TypeScript (`@stackdeck/mcp-writes`):
+  - `@stackdeck/mcp-writes` (`createWriteGuard`, `PreEffectError`, `WriteSafetyError`, `canonicalJson`)
+  - `@stackdeck/mcp-writes/mcp` (`registerSafeWriteTool`, `wrapMcpWriteTool`, `withWriteEnvelope`)
+  - `@stackdeck/mcp-writes/stores/memory` (`createMemoryStore`)
+  - `@stackdeck/mcp-writes/stores/sqlite` (`createSqliteStore`, call `store.init()`)
+  - `@stackdeck/mcp-writes/stores/postgres` (`createPostgresStore`, call `await store.init()`)
+  - `@stackdeck/mcp-writes/stores/redis` (`createRedisStore`, `nodeRedisClient`, `ioRedisClient`)
+  - `@stackdeck/mcp-writes/testing` (`verifyWriteSafetyStore`)
+- Python (`stackdeck-mcp-writes`, import `stackdeck_mcp_writes`):
+  - `WriteGuard(store=...)` (keyword-only), `guard.execute(..., input_value=...)`, `await guard.execute_async(..., input_value=...)`
+  - `safe_write_tool(guard, name=..., resolve_scope=..., authorize=...)`, `WriteContext`, `PreEffectError`, `WriteSafetyError`
+  - `MemoryStore()`, `SqliteStore(path_or_memory)` (pass a path or `":memory:"` for async tools), `PostgresStore(pg_conn)` (autocommit DB-API/psycopg connection or `query_fn` callable), `RedisStore(client, key_prefix=...)`
+- Rust (`stackdeck-mcp-writes`, crate `stackdeck_mcp_writes`):
+  - `WriteGuard::new(MemoryStore::new())`, `ExecuteRequest::new(operation, input)`, `JsonValue`, `WriteOutcome`, `WriteSafetyError`, `HandlerError::BeforeEffect`
+  - Schema and script constants: `SQLITE_SCHEMA_SQL`, `POSTGRES_SCHEMA_SQL`, `REDIS_CLAIM_LUA`, `REDIS_COMPLETE_LUA`, `REDIS_RELEASE_LUA`, `REDIS_EXTEND_LEASE_LUA`, `build_redis_store_key`
+
+## Key files
+
+- [README](../README.md) has copy-paste quick starts, MCP server examples, and concurrency benchmark numbers.
+- [Specification](../SPEC.md) defines the wire contract, input hashing, store lifecycle, retention, and errors.
+- [Agent retry rules](agents.md) describe when to retry and when to reconcile.
+- [Adoption guide](SKILL.md) lists the steps, exact API signatures, and gotchas for wrapping a write tool.
+- [Examples](../examples) include runnable TypeScript and Python refund and database demos.
+- [Canonical hash vectors](../conformance/canonical-hash.json), [Redis key vectors](../conformance/redis-keys.json), and [write guard scenarios](../conformance/write-guard.json) pin the cross-language behavior.

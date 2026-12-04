@@ -1,0 +1,28 @@
+# StackDeck MCP Writes for agents
+
+## Calling a write tool
+
+1. Generate one `idempotency_key` per logical write. Use 1 to 200 printable ASCII characters without spaces.
+2. After a transport timeout, retry with the same key and identical business arguments. Follow the tool's error code when it returns one.
+3. Use `dry_run: true` for a preview. Supply a key if the tool schema requires one. The preview leaves the key available for the write.
+
+| Result | Agent action |
+| --- | --- |
+| `validation` | Fix the invalid arguments or envelope fields. No key was bound. |
+| `in_progress` | Wait for the suggested delay. Retry with the same key and input. |
+| `conflict` | Keep the existing key tied to the original input. Verify any changed write with the user before creating a new key. |
+| `expired` | Read current state or check the external provider. Start a new write only after confirming the original outcome. |
+| `replay_unavailable` | The write may have run. Retrieve its result through a read or ask for reconciliation. |
+| `outcome_unknown` | Stop automated writes for this operation. Check with the provider or database using the original key and share the correlation ID if reconciliation needs help. |
+| `approval_required` | Wait for the indicated approval. After approval, retry with the original key and input. |
+| `forbidden` | Stop. Send the caller through the normal access or human review process if appropriate. |
+| `store_error` | Wait for the store to recover. Retry with the same key and input. |
+| `handler_error` | Stop and report the `correlation_id`. Do not assume the write did not happen unless a read confirms it. |
+
+## Wrapping a server tool
+
+Use the caller's verified tenant, workspace, or account identity to scope writes (never unverified request metadata or a shared OAuth application ID). Authorize the verified actor against the target resource before any preview, execution, or receipt replay. When an external write takes longer than its lease, extend the lease before it expires.
+
+An expired lease keeps the key bound. A handler error returns `outcome_unknown` and the guard attempts to save a terminal marker. If the handler never attempted a side effect, signal it with `PreEffectError` in TypeScript or Python. In Rust, use `execute_with_pre_effect` and return `HandlerError::BeforeEffect(error)`. Pass `providerKey` or `provider_key` to the external provider for deduplication.
+
+When a tool returns private data, project its receipt to a record ID and resolve it under the current caller's authorization. Verify a custom TypeScript store with `verifyWriteSafetyStore`. See the [specification](../SPEC.md) for language support and store behavior.

@@ -1,0 +1,526 @@
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import sqlite3
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from os import PathLike
+from typing import Any, Literal, NoReturn, Protocol
+from urllib.parse import quote
+
+from .canonical import MAX_SAFE_INTEGER, snapshot_json
+from .errors import WriteSafetyError
+from .redis_script import REDIS_CLAIM_LUA, REDIS_COMPLETE_LUA, REDIS_EXTEND_LEASE_LUA, REDIS_RELEASE_LUA
+from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, current_ms, deadline, retention, timestamp
+
+TABLE_NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]{0,62}")
+DEFAULT_TABLE_NAME = "mcp_write_receipts"
+_PG_NOW = "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
+_SQL_FIELDS = """status, claim_token, input_hash, {receipt} AS receipt_json, created_at_ms,
+    completed_at_ms, lease_expires_at_ms, expires_at_ms, retain_until_ms"""
+
+
+def _validate_table_name(name: str) -> str:
+    if not TABLE_NAME_PATTERN.fullmatch(name):
+        raise WriteSafetyError("validation", "Table name must use lowercase letters, digits, and underscores.")
+    return name
+
+
+def _table_sql(table_name: str, clock_type: str, receipt_type: str) -> str:
+    return f"""CREATE TABLE IF NOT EXISTS {_validate_table_name(table_name)} (
+  scope TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('in_progress', 'succeeded')),
+  claim_token TEXT,
+  input_hash TEXT NOT NULL,
+  receipt_json {receipt_type},
+  created_at_ms {clock_type} NOT NULL,
+  completed_at_ms {clock_type},
+  lease_expires_at_ms {clock_type},
+  expires_at_ms {clock_type},
+  retain_until_ms {clock_type},
+  PRIMARY KEY (scope, operation, idempotency_key)
+);"""
+
+
+def sqlite_schema_sql(table_name: str = DEFAULT_TABLE_NAME) -> str:
+    return _table_sql(table_name, "INTEGER", "TEXT") + (
+        f"\nCREATE INDEX IF NOT EXISTS {table_name}_expires_at_idx ON {table_name}(expires_at_ms);"
+    )
+
+
+def postgres_schema_sql(table_name: str = DEFAULT_TABLE_NAME) -> str:
+    return _table_sql(table_name, "BIGINT", "JSONB") + (
+        f"\nCREATE INDEX IF NOT EXISTS expiry_{table_name} ON {table_name}(expires_at_ms);"
+    )
+
+
+SQLITE_SCHEMA_SQL = sqlite_schema_sql()
+POSTGRES_SCHEMA_SQL = postgres_schema_sql()
+
+
+@dataclass(frozen=True)
+class ClaimResult:
+    outcome: Literal["claimed", "in_progress", "existing"]
+    record: dict[str, Any] | None = None
+    took_over_expired_lease: bool = False
+    now_ms: int | None = None
+
+
+class WriteStore(Protocol):
+    def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+              claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult: ...
+
+    def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                 receipt: Any, ttl_ms: int, now_ms: int | None = None,
+                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 replay_unavailable: bool = False) -> bool: ...
+
+    def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool: ...
+
+    def extend_lease(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                     lease_ms: int, now_ms: int | None = None) -> bool: ...
+
+
+class AsyncWriteStore(Protocol):
+    async def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+                    claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult: ...
+
+    async def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                       receipt: Any, ttl_ms: int, now_ms: int | None = None,
+                       spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                       replay_unavailable: bool = False) -> bool: ...
+
+    async def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool: ...
+
+    async def extend_lease(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                           lease_ms: int, now_ms: int | None = None) -> bool: ...
+
+
+def _now(now_ms: int | None) -> int:
+    return timestamp(current_ms() if now_ms is None else now_ms)
+
+
+def _receipt_json(receipt: Any, unavailable: bool) -> str | None:
+    return None if unavailable else json.dumps(snapshot_json(receipt), ensure_ascii=False, allow_nan=False)
+
+
+def _reject_non_finite(_: str) -> NoReturn:
+    raise ValueError("Non-finite JSON number.")
+
+
+def _receipt_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        _reject_non_finite(token)
+    return value
+
+
+def _receipt_int(token: str) -> int | float:
+    value = int(token)
+    return value if abs(value) <= MAX_SAFE_INTEGER else _receipt_float(token)
+
+
+def _decode_receipt(encoded: str | None) -> Any:
+    if encoded is None:
+        return None
+    try:
+        receipt = json.loads(encoded, parse_constant=_reject_non_finite, parse_float=_receipt_float, parse_int=_receipt_int)
+        snapshot_json(receipt)
+        return receipt
+    except (ValueError, RecursionError, WriteSafetyError) as exc:
+        raise WriteSafetyError("store_error", "Store returned an invalid receipt.") from exc
+
+
+def _record_ms(value: Any) -> int:
+    try:
+        if isinstance(value, str) and re.fullmatch(r"[0-9]+", value):
+            value = int(value)
+        return timestamp(value)
+    except (ValueError, WriteSafetyError) as exc:
+        raise WriteSafetyError("store_error", "Store returned an invalid timestamp.") from exc
+
+
+def _decode_claim(row: Sequence[Any], now_ms: int) -> ClaimResult:
+    status, token, input_hash, receipt, created, completed, lease, expires, retain = row
+    if not isinstance(input_hash, str) or not input_hash:
+        raise WriteSafetyError("store_error", "Store returned an invalid input hash.")
+    record = {"status": status, "inputHash": input_hash, "createdAtMs": _record_ms(created)}
+    if status == "in_progress" and isinstance(token, str) and token:
+        record.update(claimToken=token, leaseExpiresAtMs=_record_ms(lease))
+        return ClaimResult("in_progress", record, now_ms=now_ms)
+    if status == "succeeded" and (receipt is None or isinstance(receipt, str)):
+        record.update(receipt=_decode_receipt(receipt),
+                      completedAtMs=_record_ms(completed), expiresAtMs=_record_ms(expires),
+                      retainUntilMs=_record_ms(retain))
+        if record["expiresAtMs"] <= record["completedAtMs"] or record["retainUntilMs"] < record["expiresAtMs"]:
+            raise WriteSafetyError("store_error", "Store returned an invalid receipt lifetime.")
+        if receipt is None:
+            record["replayUnavailable"] = True
+        return ClaimResult("existing", record, now_ms=now_ms)
+    raise WriteSafetyError("store_error", "Store returned an invalid write record.")
+
+
+class MemoryStore:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._records: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+              claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult:
+        key = (scope, operation, idempotency_key)
+        now = _now(now_ms)
+        expires = deadline(now, lease_ms, "lease_ms")
+        with self._lock:
+            existing = self._records.get(key)
+            if existing is not None and existing["status"] == "succeeded":
+                if existing.get("replayUnavailable") or now < existing["retainUntilMs"]:
+                    return ClaimResult("existing", copy.deepcopy(existing), now_ms=now)
+                existing = None
+            if existing is not None:
+                return ClaimResult("in_progress", copy.deepcopy(existing), now_ms=now)
+            self._records[key] = dict(status="in_progress", claimToken=claim_token, inputHash=input_hash,
+                                      createdAtMs=now, leaseExpiresAtMs=expires)
+            return ClaimResult("claimed")
+
+    def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                 receipt: Any, ttl_ms: int, now_ms: int | None = None,
+                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 replay_unavailable: bool = False) -> bool:
+        key = (scope, operation, idempotency_key)
+        now = _now(now_ms)
+        expires = deadline(now, ttl_ms, "ttl_ms")
+        retain = deadline(now, retention(ttl_ms, spent_key_retention_ms), "spent_key_retention_ms")
+        with self._lock:
+            existing = self._records.get(key)
+            if existing is None or existing["claimToken"] != claim_token:
+                return False
+            if existing["status"] == "succeeded":
+                return True
+            encoded = _receipt_json(receipt, replay_unavailable)
+            self._records[key] = dict(status="succeeded", claimToken=claim_token,
+                                      inputHash=existing["inputHash"], createdAtMs=existing["createdAtMs"],
+                                      receipt=_decode_receipt(encoded), completedAtMs=now,
+                                      expiresAtMs=expires, retainUntilMs=retain)
+            if replay_unavailable:
+                self._records[key]["replayUnavailable"] = True
+            return True
+
+    def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool:
+        key = (scope, operation, idempotency_key)
+        with self._lock:
+            existing = self._records.get(key)
+            if existing is None or existing["status"] != "in_progress" or existing["claimToken"] != claim_token:
+                return False
+            del self._records[key]
+            return True
+
+    def extend_lease(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                     lease_ms: int, now_ms: int | None = None) -> bool:
+        now = _now(now_ms)
+        expires = deadline(now, lease_ms, "lease_ms")
+        with self._lock:
+            existing = self._records.get((scope, operation, idempotency_key))
+            if (existing is None or existing["status"] != "in_progress" or existing["claimToken"] != claim_token
+                    or existing["leaseExpiresAtMs"] <= now):
+                return False
+            existing["leaseExpiresAtMs"] = max(expires, existing["leaseExpiresAtMs"])
+            return True
+
+    def purge_expired(self, before_ms: int) -> int:
+        timestamp(before_ms, "before_ms")
+        with self._lock:
+            keys = [key for key, rec in self._records.items()
+                    if rec["status"] == "succeeded" and not rec.get("replayUnavailable") and rec["retainUntilMs"] <= before_ms]
+            for key in keys:
+                del self._records[key]
+            return len(keys)
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._records)
+
+
+class SqliteStore:
+    _key_where = "scope = ? AND operation = ? AND idempotency_key = ?"
+    _owned_where = _key_where + " AND status = 'in_progress' AND claim_token = ?"
+
+    def __init__(self, conn: sqlite3.Connection | str | PathLike[str], table_name: str = DEFAULT_TABLE_NAME) -> None:
+        self._table = _validate_table_name(table_name)
+        self.schema_sql = sqlite_schema_sql(self._table)
+        self._lock = threading.Lock()
+        self._owns_connection = not isinstance(conn, sqlite3.Connection)
+        self._conn = conn if isinstance(conn, sqlite3.Connection) else sqlite3.connect(conn, check_same_thread=False)
+
+    def close(self) -> None:
+        """Close a connection opened by this store."""
+        with self._lock:
+            if self._owns_connection:
+                self._conn.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            if self._conn.in_transaction:
+                raise WriteSafetyError("store_error", "SQLite write store requires a connection outside application transactions.")
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def init(self) -> None:
+        with self._transaction() as db:
+            for statement in self.schema_sql.split(";"):
+                if statement.strip():
+                    db.execute(statement)
+            if not db.execute(f"SELECT name FROM pragma_table_info('{self._table}') WHERE name = 'retain_until_ms'").fetchone():
+                db.execute(f"ALTER TABLE {self._table} ADD COLUMN retain_until_ms INTEGER")
+            db.execute(f"""UPDATE {self._table}
+                SET retain_until_ms = MAX(expires_at_ms, completed_at_ms + {DEFAULT_SPENT_KEY_RETENTION_MS})
+                WHERE status = 'succeeded' AND retain_until_ms IS NULL""")
+            db.execute(f"CREATE INDEX IF NOT EXISTS {self._table}_retain_until_idx ON {self._table}(retain_until_ms)")
+
+    def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+              claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult:
+        key = (scope, operation, idempotency_key)
+        with self._transaction() as db:
+            now = _now(now_ms)
+            expires = deadline(now, lease_ms, "lease_ms")
+            fields = _SQL_FIELDS.format(receipt="receipt_json")
+            row = db.execute(f"SELECT {fields} FROM {self._table} WHERE {self._key_where}", key).fetchone()
+            if row is not None:
+                existing = _decode_claim(row, now)
+                assert existing.record is not None
+                if (existing.outcome != "existing" or existing.record.get("replayUnavailable")
+                        or now < existing.record["retainUntilMs"]):
+                    return existing
+                db.execute(f"DELETE FROM {self._table} WHERE {self._key_where}", key)
+            db.execute(f"""INSERT INTO {self._table} (scope, operation, idempotency_key, status,
+                claim_token, input_hash, created_at_ms, lease_expires_at_ms)
+                VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?)""", (*key, claim_token, input_hash, now, expires))
+            return ClaimResult("claimed")
+
+    def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                 receipt: Any, ttl_ms: int, now_ms: int | None = None,
+                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 replay_unavailable: bool = False) -> bool:
+        owned = (scope, operation, idempotency_key, claim_token)
+        with self._transaction() as db:
+            now = _now(now_ms)
+            expires = deadline(now, ttl_ms, "ttl_ms")
+            retain = deadline(now, retention(ttl_ms, spent_key_retention_ms), "spent_key_retention_ms")
+            result = db.execute(f"""UPDATE {self._table} SET status = 'succeeded', receipt_json = ?,
+                completed_at_ms = ?, expires_at_ms = ?, retain_until_ms = ?, lease_expires_at_ms = NULL
+                WHERE {self._owned_where}""", (_receipt_json(receipt, replay_unavailable), now, expires, retain, *owned))
+            return result.rowcount > 0 or db.execute(f"""SELECT 1 FROM {self._table} WHERE {self._key_where}
+                AND status = 'succeeded' AND claim_token = ?""", owned).fetchone() is not None
+
+    def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool:
+        with self._transaction() as db:
+            return db.execute(f"DELETE FROM {self._table} WHERE {self._owned_where}",
+                              (scope, operation, idempotency_key, claim_token)).rowcount > 0
+
+    def extend_lease(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                     lease_ms: int, now_ms: int | None = None) -> bool:
+        with self._transaction() as db:
+            now = _now(now_ms)
+            return db.execute(f"""UPDATE {self._table}
+                SET lease_expires_at_ms = MAX(lease_expires_at_ms, ?)
+                WHERE {self._owned_where} AND lease_expires_at_ms > ?""",
+                (deadline(now, lease_ms, "lease_ms"), scope, operation, idempotency_key, claim_token, now)).rowcount > 0
+
+    def purge_expired(self, before_ms: int) -> int:
+        with self._transaction() as db:
+            return db.execute(f"""DELETE FROM {self._table}
+                              WHERE status = 'succeeded' AND receipt_json IS NOT NULL AND retain_until_ms <= ?""",
+                              (timestamp(before_ms, "before_ms"),)).rowcount
+
+
+def _pg_query_adapter(source: Any) -> Callable[[str, tuple[Any, ...]], Sequence[Sequence[Any]]]:
+    if callable(source):
+        return source
+    cursor_fn = getattr(source, "cursor", None)
+    if not callable(cursor_fn):
+        raise WriteSafetyError("validation", "PostgresStore requires a query callable or an autocommit DB-API connection.")
+    if getattr(source, "autocommit", None) is not True:
+        raise WriteSafetyError("validation", "PostgresStore requires a connection with autocommit=True.")
+    lock = threading.Lock()
+
+    def run(sql: str, params: tuple[Any, ...]) -> Sequence[Sequence[Any]]:
+        if getattr(source, "autocommit", None) is not True:
+            raise WriteSafetyError("store_error", "PostgresStore connection must stay in autocommit=True mode.")
+        with lock, source.cursor() as cur:
+            cur.execute(sql, params or None)
+            return cur.fetchall() if cur.description is not None else []
+
+    return run
+
+
+class PostgresStore:
+    """Accepts an autocommit DB-API/psycopg connection or a query callable."""
+
+    _key_where = "scope = %s AND operation = %s AND idempotency_key = %s"
+    _owned_where = _key_where + " AND status = 'in_progress' AND claim_token = %s"
+
+    def __init__(self, query_fn: Any, table_name: str = DEFAULT_TABLE_NAME) -> None:
+        self._query = _pg_query_adapter(query_fn)
+        self._table = _validate_table_name(table_name)
+        self.schema_sql = postgres_schema_sql(self._table)
+
+    def init(self) -> None:
+        for statement in self.schema_sql.split(";"):
+            if statement.strip():
+                self._query(statement, ())
+        self._query(f"ALTER TABLE {self._table} ADD COLUMN IF NOT EXISTS retain_until_ms BIGINT", ())
+        self._query(f"""UPDATE {self._table}
+            SET retain_until_ms = GREATEST(expires_at_ms, completed_at_ms + {DEFAULT_SPENT_KEY_RETENTION_MS})
+            WHERE status = 'succeeded' AND retain_until_ms IS NULL""", ())
+        self._query(f"CREATE INDEX IF NOT EXISTS retention_{self._table} ON {self._table}(retain_until_ms)", ())
+
+    def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+              claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult:
+        deadline(_now(now_ms), lease_ms, "lease_ms")
+        observed = f"COALESCE(%s::bigint, {_PG_NOW})"
+        key = (scope, operation, idempotency_key)
+        for _ in range(3):
+            rows = self._query(f"""INSERT INTO {self._table} AS stored (
+                scope, operation, idempotency_key, status, claim_token, input_hash, created_at_ms, lease_expires_at_ms
+            ) SELECT %s, %s, %s, 'in_progress', %s, %s, observed.now_ms, observed.now_ms + %s::bigint
+                FROM (SELECT {observed} AS now_ms) AS observed
+                WHERE observed.now_ms BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint
+            ON CONFLICT (scope, operation, idempotency_key) DO UPDATE SET
+                status = 'in_progress', claim_token = EXCLUDED.claim_token, input_hash = EXCLUDED.input_hash,
+                created_at_ms = {observed},
+                lease_expires_at_ms = {observed} + %s::bigint,
+                receipt_json = NULL, completed_at_ms = NULL, expires_at_ms = NULL, retain_until_ms = NULL
+            WHERE stored.status = 'succeeded' AND stored.receipt_json IS NOT NULL AND stored.retain_until_ms <= {observed}
+                AND {observed} BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint
+            RETURNING 1""",
+                (*key, claim_token, input_hash, lease_ms, now_ms, lease_ms, now_ms, now_ms, lease_ms,
+                 now_ms, now_ms, lease_ms))
+            if rows:
+                return ClaimResult("claimed")
+            fields = _SQL_FIELDS.format(receipt="receipt_json::text")
+            rows = self._query(f"""SELECT {fields}, {observed} AS now_ms FROM {self._table}
+                WHERE {self._key_where}""", (now_ms, *key))
+            if not rows:
+                continue
+            now = _record_ms(rows[0][-1])
+            existing = _decode_claim(rows[0][:-1], now)
+            assert existing.record is not None
+            if (existing.outcome == "existing" and not existing.record.get("replayUnavailable")
+                    and existing.record["retainUntilMs"] <= now):
+                continue
+            return existing
+        raise WriteSafetyError("store_error", "Postgres claim contended repeatedly.")
+
+    def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                 receipt: Any, ttl_ms: int, now_ms: int | None = None,
+                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 replay_unavailable: bool = False) -> bool:
+        retain = retention(ttl_ms, spent_key_retention_ms)
+        deadline(_now(now_ms), retain, "spent_key_retention_ms")
+        owned = (scope, operation, idempotency_key, claim_token)
+        rows = self._query(f"""WITH observed AS MATERIALIZED (SELECT COALESCE(%s::bigint, {_PG_NOW}) AS now_ms)
+            UPDATE {self._table} SET status = 'succeeded', receipt_json = %s::jsonb, completed_at_ms = observed.now_ms,
+                expires_at_ms = observed.now_ms + %s::bigint, retain_until_ms = observed.now_ms + %s::bigint,
+                lease_expires_at_ms = NULL FROM observed WHERE {self._owned_where}
+                AND observed.now_ms BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint RETURNING idempotency_key""",
+            (now_ms, _receipt_json(receipt, replay_unavailable), ttl_ms, retain, *owned, retain))
+        return bool(rows or self._query(f"""SELECT 1 FROM {self._table} WHERE {self._key_where}
+            AND status = 'succeeded' AND claim_token = %s""", owned))
+
+    def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool:
+        return bool(self._query(f"DELETE FROM {self._table} WHERE {self._owned_where} RETURNING idempotency_key",
+                                (scope, operation, idempotency_key, claim_token)))
+
+    def extend_lease(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                     lease_ms: int, now_ms: int | None = None) -> bool:
+        deadline(_now(now_ms), lease_ms, "lease_ms")
+        now = f"COALESCE(%s::bigint, {_PG_NOW})"
+        return bool(self._query(f"""UPDATE {self._table} SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, {now} + %s::bigint)
+            WHERE {self._owned_where} AND lease_expires_at_ms > {now}
+            AND {now} BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint RETURNING idempotency_key""",
+            (now_ms, lease_ms, scope, operation, idempotency_key, claim_token, now_ms, now_ms, lease_ms)))
+
+    def purge_expired(self, before_ms: int) -> int:
+        rows = self._query(f"""WITH deleted AS (DELETE FROM {self._table}
+            WHERE status = 'succeeded' AND receipt_json IS NOT NULL AND retain_until_ms <= %s RETURNING 1)
+            SELECT count(*) FROM deleted""", (timestamp(before_ms, "before_ms"),))
+        return int(rows[0][0])
+
+
+def build_redis_store_key(prefix: str, scope: str, operation: str, idempotency_key: str) -> str:
+    return prefix + ":".join(quote(value, safe="") for value in (scope, operation, idempotency_key))
+
+
+class RedisStore:
+    """Atomic store using the redis-py eval(script, numkeys, key, *args) interface."""
+
+    def __init__(self, client: Any, *, key_prefix: str = "mcp-writes:") -> None:
+        self._client = client
+        self._prefix = key_prefix
+
+    def _eval(self, script: str, key: tuple[str, str, str], *args: str) -> Any:
+        try:
+            return self._client.eval(script, 1, build_redis_store_key(self._prefix, *key), *args)
+        except Exception as exc:
+            raise WriteSafetyError("store_error", "Redis write store operation failed.") from exc
+
+    @staticmethod
+    def _flag(value: Any) -> bool:
+        if type(value) is not int or value not in (0, 1):
+            raise WriteSafetyError("store_error", "Redis returned an invalid write status.")
+        return value == 1
+
+    def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+              claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult:
+        deadline(_now(now_ms), lease_ms, "lease_ms")
+        raw = self._eval(REDIS_CLAIM_LUA, (scope, operation, idempotency_key), claim_token,
+                         "" if now_ms is None else str(now_ms), str(lease_ms), input_hash)
+        try:
+            if isinstance(raw, (list, tuple)) and all(isinstance(field, (str, bytes)) for field in raw):
+                fields = [field.decode("utf-8") if isinstance(field, bytes) else field for field in raw]
+                if len(fields) == 2 and fields[0] == "claimed" and fields[1] in ("0", "1"):
+                    return ClaimResult("claimed", took_over_expired_lease=fields[1] == "1")
+                if len(fields) == 6 and fields[0] == "in_progress":
+                    _, now, matched_hash, created, token, lease = fields
+                    if _record_ms(lease) > _record_ms(created):
+                        return _decode_claim(("in_progress", token, matched_hash, None, created, None, lease, None, None),
+                                             _record_ms(now))
+                if len(fields) == 9 and fields[0] == "existing":
+                    _, now, matched_hash, created, completed, expires, retain, marker, receipt = fields
+                    if (marker == "0" and receipt) or (marker == "1" and receipt == ""):
+                        return _decode_claim(("succeeded", None, matched_hash, receipt if marker == "0" else None,
+                                              created, completed, None, expires, retain), _record_ms(now))
+        except UnicodeError as exc:
+            raise WriteSafetyError("store_error", "Redis returned invalid UTF-8.") from exc
+        raise WriteSafetyError("store_error", "Redis returned an invalid write record.")
+
+    def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                 receipt: Any, ttl_ms: int, now_ms: int | None = None,
+                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 replay_unavailable: bool = False) -> bool:
+        retain = retention(ttl_ms, spent_key_retention_ms)
+        deadline(_now(now_ms), retain, "spent_key_retention_ms")
+        return self._flag(self._eval(REDIS_COMPLETE_LUA, (scope, operation, idempotency_key), claim_token,
+                                    "" if now_ms is None else str(now_ms), str(ttl_ms), str(retain),
+                                    "1" if replay_unavailable else "0", _receipt_json(receipt, replay_unavailable) or ""))
+
+    def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool:
+        return self._flag(self._eval(REDIS_RELEASE_LUA, (scope, operation, idempotency_key), claim_token))
+
+    def extend_lease(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                     lease_ms: int, now_ms: int | None = None) -> bool:
+        deadline(_now(now_ms), lease_ms, "lease_ms")
+        return self._flag(self._eval(REDIS_EXTEND_LEASE_LUA, (scope, operation, idempotency_key), claim_token,
+                                    "" if now_ms is None else str(now_ms), str(lease_ms)))
