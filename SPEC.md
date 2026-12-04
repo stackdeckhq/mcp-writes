@@ -17,7 +17,7 @@ Version 1 defines how a tool binds a write to an idempotency key and replays the
 | Redis store | Included | Included | Lua script and key encoding helpers |
 | Runtime package dependencies | Zero | Zero | Zero |
 
-The core TypeScript and Python packages use caller-provided database clients for SQLite, PostgreSQL, and Redis. Rust consumers implement the store trait to connect the SQL schemas or Lua scripts to a database.
+The core TypeScript and Python packages use caller-provided database clients for SQLite, PostgreSQL, and Redis. The Rust crate is intentionally scoped to the core write guard, `MemoryStore`, `WriteStore` trait, and SQL/Lua constants; consumers implement `WriteStore` to connect a database, and new Rust adapter expansion is paused until external demand warrants it.
 
 ## 2. Request envelope
 

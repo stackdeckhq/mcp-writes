@@ -200,6 +200,7 @@ async def refund_payment(payment_intent_id: str, amount_cents: int, ctx: Context
 
 - TypeScript uses `@stackdeck/mcp-writes`.
 - Python and Rust both use the package name `stackdeck-mcp-writes` on their respective registries.
+- Scope note: TypeScript and Python are the primary full-adapter packages. The Rust crate intentionally ships only the core write guard, `MemoryStore`, `WriteStore` trait, and SQL/Lua constants rather than full database or MCP framework adapters.
 
 ## Store adapters
 
