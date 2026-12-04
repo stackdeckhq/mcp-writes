@@ -10,6 +10,7 @@ from .errors import WriteSafetyError
 
 IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[\x21-\x7E]{1,200}$")
 MAX_SAFE_INTEGER = 2**53 - 1
+_OMITTED = object()
 
 
 def validate_idempotency_key(value: Any) -> str:
@@ -126,24 +127,31 @@ def canonical_json(value: Any) -> str:
     return _serialize(snapshot_json(value))
 
 
-def canonical_binding_json(operation: str, scope: str, input_value: Any) -> str:
-    return _serialize_binding(operation, scope, snapshot_json(input_value))
+def snapshot_binding_context(value: Any) -> Any:
+    return _OMITTED if value is _OMITTED else snapshot_json(value)
 
 
-def canonical_hash(operation: str, scope: str, input_value: Any) -> str:
-    payload = canonical_binding_json(operation, scope, input_value)
+def canonical_binding_json(operation: str, scope: str, input_value: Any, *, binding_context: Any = _OMITTED) -> str:
+    return _serialize_binding(operation, scope, snapshot_json(input_value), snapshot_binding_context(binding_context))
+
+
+def canonical_hash(operation: str, scope: str, input_value: Any, *, binding_context: Any = _OMITTED) -> str:
+    payload = canonical_binding_json(operation, scope, input_value, binding_context=binding_context)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def hash_snapshot(operation: str, scope: str, input_value: Any) -> str:
-    payload = _serialize_binding(operation, scope, input_value)
+def hash_snapshot(operation: str, scope: str, input_value: Any, binding_context: Any) -> str:
+    payload = _serialize_binding(operation, scope, input_value, binding_context)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _serialize_binding(operation: str, scope: str, input_value: Any) -> str:
-    return _serialize({
+def _serialize_binding(operation: str, scope: str, input_value: Any, binding_context: Any) -> str:
+    envelope = {
         "version": 1,
         "operation": _valid_string(operation),
         "scope": _valid_string(scope),
         "input": input_value,
-    })
+    }
+    if binding_context is not _OMITTED:
+        envelope["bindingContext"] = binding_context
+    return _serialize(envelope)

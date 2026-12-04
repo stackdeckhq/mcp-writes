@@ -13,12 +13,15 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 | --- | --- | --- | --- |
 | Minimum runtime | Node 22 | Python 3.10 | Rust 1.80 on Unix or Windows |
 | Guard, canonical SHA-256, dry-run, and default JSON receipts | Yes | Yes | Yes |
+| Optional binding context | Yes | Yes | Yes |
 | Authorization, provider idempotency key, and lease extension | Yes | Yes | Yes |
+| Post-resolution replay hook | Yes | Yes | Application-managed |
 | Project and resolve compact receipts | Yes | Yes | Default receipts only |
 | Human approval hooks | Yes | Yes | Application-managed |
 | MCP adapter | MCP SDK with Zod | FastMCP, sync and async tools | Application-managed |
 | Memory store | Included | Included | Included |
 | SQLite and PostgreSQL stores | Included | Included | SQL schema constants |
+| PostgreSQL client resolver and operator reconciliation | Included | Included | Application-managed |
 | Redis store | Included | Included | Lua script and key encoding helpers |
 | Runtime package dependencies | Zero | Zero | Zero |
 
@@ -31,6 +34,13 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 5. Return plain JSON from handlers (no raw SDK responses with non-enumerable properties, custom prototypes, `undefined` fields, dataclasses, `datetime`, `UUID`, `Decimal`, or Pydantic models). Pair `projectReceipt`/`resolveReceipt` (or `project_receipt`/`resolve_receipt`) whenever you project receipts; supplying only one throws `validation`.
 6. Pass `ctx.providerKey` (TypeScript) or `write.provider_key` (Python/Rust) to the downstream provider, or commit the business write and receipt in one database transaction. Extend the lease during long writes.
 7. Run [conformance tests](../conformance). Use `verifyWriteSafetyStore` to check a custom TypeScript store. See the [agent rules](agents.md) for the retry and reconciliation behavior.
+
+## Unreleased v0.2.0
+
+- When a retry must match server-controlled context, use `bindingContext` (TypeScript) or `binding_context` (Python and Rust) on the direct guard. The context changes the hash. Omission keeps the original hash, and explicit null is included. A mismatch returns `conflict`.
+- For access checks that require the resolved replay result, use `onReplay` or `on_replay` on the TypeScript or Python direct guard. Keep the pre-replay `authorize` check.
+- For Postgres row-level security, use `createPostgresStore({ client: resolveClient })` or `PostgresStore(client=resolve_client)`, then resolve the request's tenant-scoped connection. The application sets and clears the verified tenant context. Initialize with a privileged client.
+- Memory, SQLite, and PostgreSQL expose `listStuck` / `list_stuck` and `reconcile` in TypeScript and Python. Authorize the operator and confirm the effect with the provider or database before completing or releasing a stuck key. Redis and Rust use application-managed reconciliation. See the [operator contract](../SPEC.md#7-operator-reconciliation).
 
 ## First-try API reference and gotchas
 

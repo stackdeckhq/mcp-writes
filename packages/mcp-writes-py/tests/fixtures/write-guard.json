@@ -2,6 +2,34 @@
   "version": 1,
   "scenarios": [
     {
+      "name": "binding_context_conflict_and_order_independent_replay",
+      "leaseMs": 100,
+      "ttlMs": 1000,
+      "expectHandlerCalls": 1,
+      "steps": [
+        {
+          "atMs": 10, "operation": "ship", "scope": "tenant", "idempotencyKey": "bound",
+          "input": {"id": 7}, "bindingContext": {"z": null, "a": {"b": 2, "a": 1}},
+          "handlerResult": "saved", "expect": {"ok": true, "replay": false}
+        },
+        {
+          "atMs": 11, "operation": "ship", "scope": "tenant", "idempotencyKey": "bound",
+          "input": {"id": 7}, "bindingContext": {"a": {"a": 1, "b": 2}, "z": null},
+          "expect": {"ok": true, "replay": true, "result": "saved"}
+        },
+        {
+          "atMs": 12, "operation": "ship", "scope": "tenant", "idempotencyKey": "bound",
+          "input": {"id": 7}, "bindingContext": null,
+          "expect": {"ok": false, "errorCode": "conflict", "retryable": false}
+        },
+        {
+          "atMs": 13, "operation": "ship", "scope": "tenant", "idempotencyKey": "bound",
+          "input": {"id": 7},
+          "expect": {"ok": false, "errorCode": "conflict", "retryable": false}
+        }
+      ]
+    },
+    {
       "name": "fresh_write_and_exact_replay",
       "leaseMs": 10000,
       "ttlMs": 60000,

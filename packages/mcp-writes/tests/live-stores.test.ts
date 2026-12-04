@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Pool } from "pg";
+import type { PoolClient } from "pg";
 import { createClient } from "redis";
 import { test } from "vitest";
-import { createWriteGuard } from "../src/index.ts";
+import { canonicalHash, createWriteGuard } from "../src/index.ts";
 import type { StoreKey, WriteStore } from "../src/index.ts";
 import { createPostgresStore } from "../src/stores/postgres.ts";
 import { buildRedisStoreKey, createRedisStore, ioRedisClient, nodeRedisClient } from "../src/stores/redis.ts";
@@ -99,10 +101,12 @@ async function checkRetention(store: WriteStore, purge?: (before: number) => num
 async function crossLanguageReplay(store: WriteStore, backend: "postgres" | "redis", namespace: string) {
   if (!PYTHON) throw new Error("MCP_WRITES_PYTHON must point to the integration Python environment.");
   const guard = createWriteGuard({ store });
+  const bindingContext = { tenant: { region: "eu", id: 17 }, claims: [null, "refunds"] };
   const values = [null, "null", "refund_1", [], { cents: 9007199254740991, list: [] }];
   for (const [index, value] of values.entries()) {
     const options = {
       ...key, idempotencyKey: `refund!${index}`, input: { index, name: "返金" },
+      bindingContext,
       handler: () => value, projectReceipt: () => value, resolveReceipt: (receipt: unknown) => receipt,
     };
     assert.equal((await guard.execute(options)).replay, false);
@@ -110,12 +114,29 @@ async function crossLanguageReplay(store: WriteStore, backend: "postgres" | "red
   }
   await assert.rejects(guard.execute({
     ...key, idempotencyKey: "marker!", input: { index: -1, name: "返金" },
+    bindingContext,
     handler: () => "private result",
     projectReceipt: () => { throw new Error("private projection error"); },
     resolveReceipt: () => "unreachable",
   }), { code: "replay_unavailable" });
   const { stdout } = await execute(PYTHON, ["-B", pythonReplay, backend, namespace, JSON.stringify(values)]);
-  assert.equal(stdout.trim(), "verified 5 receipts and 1 terminal marker");
+  const python = JSON.parse(stdout) as { replayed: number; terminalMarker: boolean; writtenHashes: string[] };
+  assert.equal(python.replayed, values.length);
+  assert.equal(python.terminalMarker, true);
+  for (const [index, value] of values.entries()) {
+    const options = {
+      ...key, idempotencyKey: `python!${index}`, input: { index, name: "返金" }, bindingContext,
+      handler: () => assert.fail("TypeScript attempted to execute a Python write"),
+      projectReceipt: () => assert.fail("TypeScript attempted to project a Python write"),
+      resolveReceipt: (receipt: unknown) => receipt,
+    };
+    const replayed = await guard.execute(options);
+    assert.equal(replayed.dryRun, false);
+    assert.equal(replayed.replay, true);
+    assert.deepEqual(replayed.result, value);
+    assert.equal(replayed.inputHash, python.writtenHashes[index]);
+    await assert.rejects(guard.execute({ ...options, bindingContext: null }), { code: "conflict" });
+  }
 }
 
 test.skipIf(!PG_URL)("Postgres real SQL passes conformance, clock, ownership, retention and purge", async () => {
@@ -136,7 +157,7 @@ test.skipIf(!PG_URL)("Postgres real SQL passes conformance, clock, ownership, re
   }
 });
 
-test.skipIf(!PG_URL || !PYTHON)("Postgres TypeScript write replays in Python with exact JSON receipt types", async () => {
+test.skipIf(!PG_URL || !PYTHON)("Postgres TypeScript and Python cross-replay bound receipts in both directions", async () => {
   const pool = new Pool({ connectionString: PG_URL });
   const table = `pg_${randomUUID().replaceAll("-", "")}`;
   const store = createPostgresStore({ client: pool, tableName: table });
@@ -146,6 +167,113 @@ test.skipIf(!PG_URL || !PYTHON)("Postgres TypeScript write replays in Python wit
   } finally {
     await pool.query(`DROP TABLE IF EXISTS ${table}`);
     await pool.end();
+  }
+});
+
+test.skipIf(!PG_URL)("Postgres request resolver and forced RLS isolate tenant receipt operations", async () => {
+  const pool = new Pool({ connectionString: PG_URL });
+  const suffix = randomUUID().replaceAll("-", "");
+  const table = `pg_rls_${suffix}`;
+  const role = `mcp_role_${suffix}`;
+  const admin = createPostgresStore({ client: pool, tableName: table });
+  const requestClient = new AsyncLocalStorage<PoolClient>();
+  const store = createPostgresStore({
+    tableName: table,
+    client: () => {
+      const client = requestClient.getStore();
+      assert.ok(client, "a request connection is required");
+      return Promise.resolve(client);
+    },
+  });
+  const guard = createWriteGuard({ store, clock: () => 200 });
+  const binding = { operation: "ship", scope: "tenant_b", input: { id: 7 }, bindingContext: { region: "eu" } };
+  const completeKey = { operation: binding.operation, scope: binding.scope, idempotencyKey: "complete" };
+  const releaseKey = { ...completeKey, idempotencyKey: "release" };
+  const inputHash = await canonicalHash(binding);
+  const receipt = { kind: "write_receipt", version: 1, value: "shipped" };
+  const complete = { ...completeKey, inputHash, action: "complete" as const, receipt, nowMs: 200 };
+  const release = { ...releaseKey, inputHash, action: "release" as const, nowMs: 200 };
+  const executeB = () => guard.execute({
+    ...binding, idempotencyKey: completeKey.idempotencyKey,
+    handler: () => assert.fail("the handler must never run while checking replay"),
+  });
+
+  async function asTenant(tenant: string | undefined, work: (client: PoolClient) => Promise<void>) {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(`SET LOCAL ROLE ${role}`);
+      if (tenant !== undefined) await client.query("SELECT set_config('mcp_writes.tenant', $1, true)", [tenant]);
+      await requestClient.run(client, () => work(client));
+      await client.query("COMMIT");
+    } finally {
+      try {
+        await client.query("ROLLBACK");
+      } finally {
+        client.release();
+      }
+    }
+  }
+
+  try {
+    await admin.init();
+    await pool.query(`CREATE ROLE ${role} NOLOGIN NOSUPERUSER NOBYPASSRLS;
+      GRANT SELECT, INSERT, UPDATE, DELETE ON ${table} TO ${role};
+      ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY;
+      ALTER TABLE ${table} FORCE ROW LEVEL SECURITY;
+      CREATE POLICY tenant_receipts ON ${table} TO ${role}
+      USING (scope = NULLIF(current_setting('mcp_writes.tenant', true), ''))
+      WITH CHECK (scope = NULLIF(current_setting('mcp_writes.tenant', true), ''))`);
+
+    await asTenant("tenant_b", async (client) => {
+      const identity = await client.query(`SELECT r.rolsuper, r.rolbypassrls, c.relforcerowsecurity, c.relowner = r.oid AS owner
+        FROM pg_roles r, pg_class c WHERE r.rolname = current_user AND c.oid = $1::regclass`, [table]);
+      assert.deepEqual(identity.rows, [{ rolsuper: false, rolbypassrls: false, relforcerowsecurity: true, owner: false }]);
+      assert.equal((await store.claim({ ...completeKey, inputHash, claimToken: "old", leaseMs: 50, nowMs: 100 })).outcome, "claimed");
+      assert.equal((await store.claim({ ...releaseKey, inputHash, claimToken: "marker", leaseMs: 50, nowMs: 101 })).outcome, "claimed");
+      assert.equal((await store.complete({ ...releaseKey, claimToken: "marker", receipt: null,
+        replayUnavailable: true, ttlMs: 1_000, nowMs: 120 })).updated, true);
+    });
+    await asTenant("tenant_a", async () => {
+      assert.equal((await store.claim({ ...completeKey, scope: "tenant_a", inputHash,
+        claimToken: "tenant-a", leaseMs: 50, nowMs: 100 })).outcome, "claimed");
+      assert.deepEqual((await store.listStuck({ nowMs: 200 })).map((row) => row.scope), ["tenant_a"]);
+      assert.deepEqual(await store.listStuck({ scope: "tenant_b", nowMs: 200 }), []);
+      assert.equal((await store.reconcile(complete)).updated, false);
+      assert.equal((await store.reconcile(release)).updated, false);
+    });
+    await asTenant("tenant_b", async () => {
+      assert.deepEqual((await store.listStuck({ nowMs: 200 })).map((row) => [row.idempotencyKey, row.reason]),
+        [["complete", "lease_expired"], ["release", "replay_unavailable"]]);
+      assert.equal((await store.reconcile({ ...complete, inputHash: "wrong" })).updated, false);
+      assert.equal((await store.reconcile(complete)).updated, true);
+      assert.equal((await store.complete({ ...completeKey, claimToken: "old", receipt: "stale", ttlMs: 1_000, nowMs: 210 })).updated, false);
+      assert.equal((await store.reconcile(release)).updated, true);
+      assert.deepEqual(await store.listStuck({ nowMs: 200 }), []);
+      assert.equal((await store.claim({ ...releaseKey, inputHash, claimToken: "fresh", leaseMs: 50, nowMs: 200 })).outcome, "claimed");
+      const replay = await executeB();
+      assert.equal(replay.dryRun, false);
+      assert.equal(replay.replay, true);
+      assert.equal(replay.result, "shipped");
+    });
+    await asTenant("tenant_a", async () => {
+      await assert.rejects(executeB, { code: "store_error" });
+    });
+    await asTenant(undefined, async () => {
+      assert.deepEqual(await store.listStuck({ nowMs: 300 }), []);
+      assert.equal((await store.reconcile({ ...release, nowMs: 300 })).updated, false);
+      await assert.rejects(executeB, { code: "store_error" });
+    });
+    await asTenant(undefined, async () => {
+      const fresh = { ...releaseKey, idempotencyKey: "missing-tenant" };
+      await assert.rejects(store.claim({ ...fresh, inputHash, claimToken: "missing", leaseMs: 50 }), { code: "42501" });
+    });
+  } finally {
+    try {
+      await pool.query(`DROP TABLE IF EXISTS ${table}; DROP ROLE IF EXISTS ${role}`);
+    } finally {
+      await pool.end();
+    }
   }
 });
 
@@ -191,6 +319,6 @@ test.skipIf(!REDIS_URL)("Redis real Lua validates records and passes conformance
   });
 });
 
-test.skipIf(!REDIS_URL || !PYTHON)("Redis TypeScript write replays in Python without altering opaque receipt text", async () => {
+test.skipIf(!REDIS_URL || !PYTHON)("Redis TypeScript and Python cross-replay bound receipts in both directions", async () => {
   await withRedis(async (store, _client, prefix) => crossLanguageReplay(store, "redis", prefix));
 });

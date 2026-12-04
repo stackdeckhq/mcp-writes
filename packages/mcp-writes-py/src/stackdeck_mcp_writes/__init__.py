@@ -5,7 +5,7 @@ from .canonical import (
     validate_idempotency_key,
 )
 from .errors import WRITE_SAFETY_ERROR_CODES, PreEffectError, WriteSafetyError, WriteToolError
-from .guard import ApprovalBinding, ApprovalHook, ApprovalRequest, WriteContext, WriteGuard, WriteOutcome, safe_write_tool
+from .guard import ApprovalBinding, ApprovalHook, ApprovalRequest, ReplayHook, WriteContext, WriteGuard, WriteOutcome, safe_write_tool
 from .stores import (
     POSTGRES_SCHEMA_SQL,
     REDIS_CLAIM_LUA,
@@ -16,15 +16,23 @@ from .stores import (
     AsyncWriteStore,
     ClaimResult,
     MemoryStore,
+    PostgresClient,
+    PostgresClientResolver,
+    PostgresConnection,
+    PostgresQuery,
     PostgresStore,
+    ReconcileAction,
+    ReconcilableWriteStore,
     RedisStore,
     SqliteStore,
+    StuckReason,
+    StuckWriteRecord,
     WriteStore,
     build_redis_store_key,
     postgres_schema_sql,
     sqlite_schema_sql,
 )
-from .timing import DEFAULT_SPENT_KEY_RETENTION_MS
+from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS
 
 __all__ = [
     "ApprovalBinding",
@@ -34,16 +42,26 @@ __all__ = [
     "ClaimResult",
     "MemoryStore",
     "DEFAULT_SPENT_KEY_RETENTION_MS",
+    "DEFAULT_TTL_MS",
     "POSTGRES_SCHEMA_SQL",
+    "PostgresClient",
+    "PostgresClientResolver",
+    "PostgresConnection",
+    "PostgresQuery",
     "PostgresStore",
     "PreEffectError",
     "REDIS_CLAIM_LUA",
     "REDIS_COMPLETE_LUA",
     "REDIS_EXTEND_LEASE_LUA",
     "REDIS_RELEASE_LUA",
+    "ReconcileAction",
+    "ReconcilableWriteStore",
     "RedisStore",
+    "ReplayHook",
     "SQLITE_SCHEMA_SQL",
     "SqliteStore",
+    "StuckReason",
+    "StuckWriteRecord",
     "WRITE_SAFETY_ERROR_CODES",
     "WriteContext",
     "WriteGuard",

@@ -6,6 +6,7 @@ from .canonical import MAX_SAFE_INTEGER
 from .errors import WriteSafetyError
 
 DEFAULT_SPENT_KEY_RETENTION_MS = 604_800_000
+DEFAULT_TTL_MS = 86_400_000
 
 
 def current_ms() -> int:

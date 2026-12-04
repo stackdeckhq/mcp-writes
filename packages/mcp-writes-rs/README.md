@@ -50,6 +50,12 @@ fn main() -> Result<(), WriteSafetyError> {
 
 See the [language support matrix](https://github.com/stackdeckhq/mcp-writes/blob/main/SPEC.md#1-language-support) and [agent retry rules](https://github.com/stackdeckhq/mcp-writes/blob/main/docs/agents.md).
 
+## Unreleased v0.2.0
+
+Set `ExecuteRequest::binding_context` to `Some(JsonValue)` to bind trusted server context to the input hash. `None` keeps the existing hash. `Some(JsonValue::Null)` hashes explicit JSON null. The same bound key with changed context returns `conflict`.
+
+`canonical_binding_json_with_context` and `canonical_hash_with_context` accept `Option<&JsonValue>` and produce the same canonical bytes and hash as TypeScript and Python. The original three-argument helpers still hash without context. Applications own post-resolution access checks and operator reconciliation for their stores.
+
 ## License
 
 MIT. See [LICENSE](https://github.com/stackdeckhq/mcp-writes/blob/main/LICENSE).

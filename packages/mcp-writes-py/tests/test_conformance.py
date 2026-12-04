@@ -4,6 +4,7 @@ import json
 import sqlite3
 import sys
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,10 @@ def load_fixture(name: str) -> dict[str, Any]:
         )
     return json.loads(bundled.read_text("utf-8"))
 
+
+def binding_options(item: dict[str, Any]) -> dict[str, Any]:
+    return {"binding_context": item["bindingContext"]} if "bindingContext" in item else {}
+
 from stackdeck_mcp_writes import (  # noqa: E402
     MemoryStore,
     SqliteStore,
@@ -35,18 +40,104 @@ from stackdeck_mcp_writes import (  # noqa: E402
 )
 
 
+class ReplayConformanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_replay_hook_vector(self) -> None:
+        vector = load_fixture("operator-replay.json")["replay"]
+        guard = WriteGuard(store=MemoryStore())
+        events: list[str] = []
+        allowed = False
+
+        def handler(*_: Any) -> Any:
+            events.append("handler")
+            return "original result"
+
+        def project(*_: Any) -> Any:
+            events.append("project")
+            return vector["receipt"]
+
+        def resolve(receipt: Any, *_: Any) -> Any:
+            events.append("resolve")
+            self.assertEqual(receipt, vector["receipt"])
+            return vector["resolved"]
+
+        def check(result: Any, data: Any, ctx: Any) -> None:
+            events.append("onReplay")
+            self.assertEqual(result, vector["resolved"])
+            self.assertEqual(data, vector["input"])
+            self.assertEqual(ctx.input_hash, original.input_hash)
+            if not allowed:
+                raise WriteSafetyError(vector["deniedCode"], "denied")
+
+        async def async_check(result: Any, data: Any, ctx: Any) -> None:
+            check(result, data, ctx)
+
+        args = dict(scope=vector["scope"], operation=vector["operation"], idempotency_key=vector["idempotencyKey"],
+                    input_value=vector["input"], handler=handler, project_receipt=project, resolve_receipt=resolve)
+        original = guard.execute(**args, on_replay=check)
+        self.assertFalse(original.replay)
+        with self.assertRaises(WriteSafetyError) as denied:
+            guard.execute(**args, on_replay=check)
+        self.assertEqual(denied.exception.code, vector["deniedCode"])
+        allowed = True
+        replay = await guard.execute_async(**args, on_replay=async_check)
+        self.assertTrue(replay.replay)
+        self.assertEqual(replay.result, vector["resolved"])
+        self.assertEqual(events, vector["expectedEvents"])
+
+
 class ConformanceTests(unittest.TestCase):
+    def test_reconcile_vectors(self) -> None:
+        vector = load_fixture("operator-replay.json")["reconcile"]
+        key = dict(scope=vector["scope"], operation=vector["operation"])
+        now = vector["nowMs"]
+        sqlite = SqliteStore(":memory:")
+        self.addCleanup(sqlite.close)
+        sqlite.init()
+        for store in (MemoryStore(), sqlite):
+            with self.subTest(store=type(store).__name__):
+                for claim in vector["claims"]:
+                    item_key = dict(key, operation=claim.get("operation", key["operation"]),
+                                    idempotency_key=claim["idempotencyKey"])
+                    store.claim(**item_key, input_hash=claim["inputHash"], claim_token="owner",
+                                now_ms=claim["createdAtMs"], lease_ms=claim["leaseMs"])
+                    if "terminalAtMs" in claim:
+                        store.complete(**item_key, claim_token="owner", now_ms=claim["terminalAtMs"],
+                                       ttl_ms=100, receipt=None, replay_unavailable=True)
+
+                listed = store.list_stuck(**key, now_ms=now)
+                self.assertEqual([asdict(row) for row in listed], [
+                    dict(key, idempotency_key=row["idempotencyKey"], input_hash=row["inputHash"],
+                         status=row["status"], reason=row["reason"], created_at_ms=row["createdAtMs"],
+                         lease_expires_at_ms=row.get("leaseExpiresAtMs"), completed_at_ms=row.get("completedAtMs"))
+                    for row in vector["expectedStuck"]
+                ])
+                self.assertEqual(store.list_stuck(**key, now_ms=now, limit=1), listed[:1])
+                for action in vector["actions"]:
+                    self.assertEqual(store.reconcile(**key, idempotency_key=action["idempotencyKey"],
+                                                     input_hash=action["inputHash"], action=action["action"], now_ms=now,
+                                                     **({"receipt": action["receipt"]} if "receipt" in action else {})),
+                                     action["updated"])
+                self.assertEqual(store.list_stuck(**key, now_ms=now), [])
+                completed = store.claim(**key, idempotency_key="expired", input_hash="h-expired",
+                                        claim_token="next", now_ms=now, lease_ms=10)
+                self.assertEqual(completed.record["receipt"], vector["actions"][2]["receipt"])
+                self.assertFalse(store.complete(**key, idempotency_key="expired", claim_token="owner",
+                                                now_ms=now, ttl_ms=100, receipt="stale"))
+                self.assertEqual(store.claim(**key, idempotency_key="unavailable", input_hash="h-terminal",
+                                             claim_token="next", now_ms=now, lease_ms=10).outcome, "claimed")
+
     def test_canonical_hash_vectors(self) -> None:
         data = load_fixture("canonical-hash.json")
         for case in data["cases"]:
             with self.subTest(case=case["name"]):
-                actual_json = canonical_binding_json(case["operation"], case["scope"], case["input"])
+                actual_json = canonical_binding_json(case["operation"], case["scope"], case["input"], **binding_options(case))
                 self.assertEqual(actual_json, case["expectedCanonicalJson"])
-                actual_hash = canonical_hash(case["operation"], case["scope"], case["input"])
+                actual_hash = canonical_hash(case["operation"], case["scope"], case["input"], **binding_options(case))
                 self.assertEqual(actual_hash, case["expectedSha256"])
                 parsed = json.loads(actual_json)
                 self.assertEqual(canonical_json(parsed), actual_json)
-                self.assertEqual(canonical_hash(parsed["operation"], parsed["scope"], parsed["input"]), actual_hash)
+                self.assertEqual(canonical_hash(parsed["operation"], parsed["scope"], parsed["input"],
+                                                **binding_options(parsed)), actual_hash)
 
     def test_hashing_and_execution_allow_exactly_128_nested_input_containers(self):
         input_value = []
@@ -99,6 +190,7 @@ class ConformanceTests(unittest.TestCase):
                             dry_run=step.get("dryRun", False),
                             intent=step.get("intent"),
                             input_value=step["input"],
+                            **binding_options(step),
                             preview=preview_fn,
                             handler=_handler,
                         )
@@ -120,6 +212,7 @@ class ConformanceTests(unittest.TestCase):
                                 dry_run=step.get("dryRun", False),
                                 intent=step.get("intent"),
                                 input_value=step["input"],
+                                **binding_options(step),
                                 preview=preview_fn,
                                 handler=_handler,
                             )

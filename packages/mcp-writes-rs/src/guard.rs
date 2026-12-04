@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{ErrorCode, HandlerError, WriteSafetyError};
-use crate::json::{canonical_hash, canonical_json, JsonValue};
+use crate::json::{canonical_hash_with_context, canonical_json, JsonValue};
 use crate::sha256::sha256_hex;
 use crate::store::{
     deadline, duration, retention, timestamp, ClaimRequest, ClaimResult, CompleteRequest,
@@ -134,6 +134,7 @@ pub struct ExecuteRequest<'a> {
     pub dry_run: bool,
     pub intent: Option<&'a str>,
     pub input: JsonValue,
+    pub binding_context: Option<JsonValue>,
     pub now_ms: Option<i64>,
     pub lease_ms: Option<i64>,
     pub ttl_ms: Option<i64>,
@@ -145,6 +146,7 @@ impl<'a> ExecuteRequest<'a> {
     pub fn new(operation: &'a str, input: JsonValue) -> Self {
         Self {
             operation, input, scope: None, idempotency_key: None, dry_run: false, intent: None,
+            binding_context: None,
             now_ms: None, lease_ms: None, ttl_ms: None, spent_key_retention_ms: None, authorize: None,
         }
     }
@@ -233,7 +235,7 @@ impl<S: WriteStore> WriteGuard<S> {
         let ttl_ms = req.ttl_ms.unwrap_or(self.default_ttl_ms);
         let spent_key_retention_ms = retention(ttl_ms, req.spent_key_retention_ms.unwrap_or(self.default_retention_ms))?;
         let correlation_id = random_id("corr")?;
-        let input_hash = canonical_hash(req.operation, scope, &req.input)?;
+        let input_hash = canonical_hash_with_context(req.operation, scope, &req.input, req.binding_context.as_ref())?;
         let mut ctx = WriteContext {
             operation: req.operation.to_owned(), scope: scope.to_owned(), idempotency_key: id.map(str::to_owned),
             intent: req.intent.map(str::to_owned), correlation_id: correlation_id.clone(), input_hash: input_hash.clone(),

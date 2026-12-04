@@ -6,23 +6,43 @@ import math
 import re
 import sqlite3
 import threading
+from _thread import LockType
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from os import PathLike
-from typing import Any, Literal, NoReturn, Protocol
+from typing import Any, ContextManager, Literal, NoReturn, Protocol
 from urllib.parse import quote
 
-from .canonical import MAX_SAFE_INTEGER, snapshot_json
+from .canonical import MAX_SAFE_INTEGER, _OMITTED, snapshot_json
 from .errors import WriteSafetyError
 from .redis_script import REDIS_CLAIM_LUA, REDIS_COMPLETE_LUA, REDIS_EXTEND_LEASE_LUA, REDIS_RELEASE_LUA
-from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, current_ms, deadline, retention, timestamp
+from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, current_ms, deadline, retention, timestamp
 
 TABLE_NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 DEFAULT_TABLE_NAME = "mcp_write_receipts"
 _PG_NOW = "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
 _SQL_FIELDS = """status, claim_token, input_hash, {receipt} AS receipt_json, created_at_ms,
     completed_at_ms, lease_expires_at_ms, expires_at_ms, retain_until_ms"""
+_STUCK_FIELDS = "scope, operation, idempotency_key, input_hash, status, created_at_ms, lease_expires_at_ms, completed_at_ms"
+_STUCK_WHERE = """((status = 'in_progress' AND lease_expires_at_ms <= {now})
+    OR (status = 'succeeded' AND receipt_json IS NULL))"""
+
+StuckReason = Literal["lease_expired", "replay_unavailable"]
+ReconcileAction = Literal["complete", "release"]
+
+
+@dataclass(frozen=True)
+class StuckWriteRecord:
+    scope: str
+    operation: str
+    idempotency_key: str
+    input_hash: str
+    status: Literal["in_progress", "succeeded"]
+    reason: StuckReason
+    created_at_ms: int
+    lease_expires_at_ms: int | None = None
+    completed_at_ms: int | None = None
 
 
 def _validate_table_name(name: str) -> str:
@@ -103,6 +123,15 @@ class AsyncWriteStore(Protocol):
                            lease_ms: int, now_ms: int | None = None) -> bool: ...
 
 
+class ReconcilableWriteStore(WriteStore, Protocol):
+    def list_stuck(self, *, scope: str | None = None, operation: str | None = None,
+                   now_ms: int | None = None, limit: int = 100) -> list[StuckWriteRecord]: ...
+
+    def reconcile(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+                  action: ReconcileAction, receipt: Any = _OMITTED, now_ms: int | None = None,
+                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS) -> bool: ...
+
+
 def _now(now_ms: int | None) -> int:
     return timestamp(current_ms() if now_ms is None else now_ms)
 
@@ -145,6 +174,41 @@ def _record_ms(value: Any) -> int:
         return timestamp(value)
     except (ValueError, WriteSafetyError) as exc:
         raise WriteSafetyError("store_error", "Store returned an invalid timestamp.") from exc
+
+
+def _stuck_limit(limit: int) -> int:
+    if type(limit) is not int or not 1 <= limit <= 1_000:
+        raise WriteSafetyError("validation", "limit must be an integer between 1 and 1000.", details={"field": "limit"})
+    return limit
+
+
+def _stuck_filters(sql: str, scope: str | None, operation: str | None, placeholder: str) -> tuple[str, list[str]]:
+    params = []
+    for column, value in (("scope", scope), ("operation", operation)):
+        if value is not None:
+            sql += f" AND {column} = {placeholder}"
+            params.append(value)
+    return sql, params
+
+
+def _decode_stuck(row: Sequence[Any]) -> StuckWriteRecord:
+    scope, operation, key, input_hash, status, created, lease, completed = row
+    if not all(isinstance(value, str) for value in (scope, operation, key, input_hash)):
+        raise WriteSafetyError("store_error", "Store returned an invalid stuck record.")
+    if status == "in_progress":
+        return StuckWriteRecord(scope, operation, key, input_hash, "in_progress", "lease_expired",
+                                _record_ms(created), lease_expires_at_ms=_record_ms(lease))
+    if status == "succeeded":
+        return StuckWriteRecord(scope, operation, key, input_hash, "succeeded", "replay_unavailable",
+                                _record_ms(created), completed_at_ms=_record_ms(completed))
+    raise WriteSafetyError("store_error", "Store returned an invalid stuck record status.")
+
+
+def _validate_reconcile(action: ReconcileAction, receipt: Any) -> None:
+    if action not in ("complete", "release"):
+        raise WriteSafetyError("validation", "action must be complete or release.", details={"field": "action"})
+    if action == "complete" and receipt is _OMITTED:
+        raise WriteSafetyError("validation", "Completing reconciliation requires a receipt.", details={"field": "receipt"})
 
 
 def _decode_claim(row: Sequence[Any], now_ms: int) -> ClaimResult:
@@ -246,6 +310,46 @@ class MemoryStore:
         with self._lock:
             return len(self._records)
 
+    @staticmethod
+    def _is_stuck(record: dict[str, Any], now: int) -> bool:
+        if record["status"] == "in_progress":
+            return record["leaseExpiresAtMs"] <= now
+        return record.get("replayUnavailable", False)
+
+    def list_stuck(self, *, scope: str | None = None, operation: str | None = None,
+                   now_ms: int | None = None, limit: int = 100) -> list[StuckWriteRecord]:
+        now = _now(now_ms)
+        limit = _stuck_limit(limit)
+        with self._lock:
+            found = [
+                _decode_stuck((*key, row["inputHash"], row["status"], row["createdAtMs"],
+                               row.get("leaseExpiresAtMs"), row.get("completedAtMs")))
+                for key, row in self._records.items()
+                if (scope is None or key[0] == scope) and (operation is None or key[1] == operation)
+                and self._is_stuck(row, now)
+            ]
+        return sorted(found, key=lambda row: row.created_at_ms)[:limit]
+
+    def reconcile(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+                  action: ReconcileAction, receipt: Any = _OMITTED, now_ms: int | None = None,
+                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS) -> bool:
+        _validate_reconcile(action, receipt)
+        now = _now(now_ms)
+        key = (scope, operation, idempotency_key)
+        with self._lock:
+            row = self._records.get(key)
+            if row is None or row["inputHash"] != input_hash or not self._is_stuck(row, now):
+                return False
+            if action == "release":
+                del self._records[key]
+                return True
+            retain = retention(ttl_ms, spent_key_retention_ms)
+            self._records[key] = dict(status="succeeded", claimToken=None, inputHash=input_hash,
+                                      receipt=_decode_receipt(_receipt_json(receipt, False)), createdAtMs=row["createdAtMs"],
+                                      completedAtMs=now, expiresAtMs=deadline(now, ttl_ms, "ttl_ms"),
+                                      retainUntilMs=deadline(now, retain, "spent_key_retention_ms"))
+            return True
+
 
 class SqliteStore:
     _key_where = "scope = ? AND operation = ? AND idempotency_key = ?"
@@ -344,19 +448,67 @@ class SqliteStore:
                               WHERE status = 'succeeded' AND receipt_json IS NOT NULL AND retain_until_ms <= ?""",
                               (timestamp(before_ms, "before_ms"),)).rowcount
 
+    def list_stuck(self, *, scope: str | None = None, operation: str | None = None,
+                   now_ms: int | None = None, limit: int = 100) -> list[StuckWriteRecord]:
+        limit = _stuck_limit(limit)
+        where, filters = _stuck_filters(_STUCK_WHERE.format(now="?"), scope, operation, "?")
+        with self._transaction() as db:
+            rows = db.execute(f"""SELECT {_STUCK_FIELDS} FROM {self._table}
+                WHERE {where} ORDER BY created_at_ms ASC LIMIT ?""", (_now(now_ms), *filters, limit)).fetchall()
+        return [_decode_stuck(row) for row in rows]
 
-def _pg_query_adapter(source: Any) -> Callable[[str, tuple[Any, ...]], Sequence[Sequence[Any]]]:
+    def reconcile(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+                  action: ReconcileAction, receipt: Any = _OMITTED, now_ms: int | None = None,
+                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS) -> bool:
+        _validate_reconcile(action, receipt)
+        where = f"{self._key_where} AND input_hash = ? AND {_STUCK_WHERE.format(now='?')}"
+        with self._transaction() as db:
+            now = _now(now_ms)
+            params = (scope, operation, idempotency_key, input_hash, now)
+            if action == "release":
+                return db.execute(f"DELETE FROM {self._table} WHERE {where}", params).rowcount > 0
+            retain = retention(ttl_ms, spent_key_retention_ms)
+            return db.execute(f"""UPDATE {self._table} SET status = 'succeeded', claim_token = NULL,
+                receipt_json = ?, completed_at_ms = ?, expires_at_ms = ?, retain_until_ms = ?,
+                lease_expires_at_ms = NULL WHERE {where}""",
+                (_receipt_json(receipt, False), now, deadline(now, ttl_ms, "ttl_ms"),
+                 deadline(now, retain, "spent_key_retention_ms"), *params)).rowcount > 0
+
+
+PostgresQuery = Callable[[str, tuple[Any, ...]], Sequence[Sequence[Any]]]
+
+
+class PostgresCursor(Protocol):
+    @property
+    def description(self) -> Sequence[Any] | None: ...
+
+    def execute(self, sql: str, params: tuple[Any, ...] | None, /) -> Any: ...
+
+    def fetchall(self) -> Sequence[Sequence[Any]]: ...
+
+
+class PostgresConnection(Protocol):
+    @property
+    def autocommit(self) -> bool: ...
+
+    def cursor(self) -> ContextManager[PostgresCursor]: ...
+
+
+PostgresClient = PostgresConnection | PostgresQuery
+PostgresClientResolver = Callable[[], PostgresClient]
+
+
+def _pg_query_adapter(source: PostgresClient, lock: LockType, *, require_autocommit: bool) -> PostgresQuery:
     if callable(source):
         return source
     cursor_fn = getattr(source, "cursor", None)
     if not callable(cursor_fn):
         raise WriteSafetyError("validation", "PostgresStore requires a query callable or an autocommit DB-API connection.")
-    if getattr(source, "autocommit", None) is not True:
+    if require_autocommit and getattr(source, "autocommit", None) is not True:
         raise WriteSafetyError("validation", "PostgresStore requires a connection with autocommit=True.")
-    lock = threading.Lock()
 
     def run(sql: str, params: tuple[Any, ...]) -> Sequence[Sequence[Any]]:
-        if getattr(source, "autocommit", None) is not True:
+        if require_autocommit and getattr(source, "autocommit", None) is not True:
             raise WriteSafetyError("store_error", "PostgresStore connection must stay in autocommit=True mode.")
         with lock, source.cursor() as cur:
             cur.execute(sql, params or None)
@@ -366,33 +518,47 @@ def _pg_query_adapter(source: Any) -> Callable[[str, tuple[Any, ...]], Sequence[
 
 
 class PostgresStore:
-    """Accepts an autocommit DB-API/psycopg connection or a query callable."""
+    """Accepts a static client or a resolver for a caller-owned request connection."""
 
     _key_where = "scope = %s AND operation = %s AND idempotency_key = %s"
     _owned_where = _key_where + " AND status = 'in_progress' AND claim_token = %s"
 
-    def __init__(self, query_fn: Any, table_name: str = DEFAULT_TABLE_NAME) -> None:
-        self._query = _pg_query_adapter(query_fn)
+    def __init__(self, query_fn: PostgresClient | None = None, table_name: str = DEFAULT_TABLE_NAME,
+                 *, client: PostgresConnection | PostgresClientResolver | None = None) -> None:
+        if (query_fn is None) == (client is None):
+            raise WriteSafetyError("validation", "Provide one Postgres client or query callable.")
+        lock = threading.Lock()
+        if callable(client):
+            def resolve() -> PostgresQuery:
+                return _pg_query_adapter(client(), lock, require_autocommit=False)
+            self._resolve_query = resolve
+        else:
+            source = query_fn if client is None else client
+            assert source is not None
+            query = _pg_query_adapter(source, lock, require_autocommit=True)
+            self._resolve_query = lambda: query
         self._table = _validate_table_name(table_name)
         self.schema_sql = postgres_schema_sql(self._table)
 
     def init(self) -> None:
+        query = self._resolve_query()
         for statement in self.schema_sql.split(";"):
             if statement.strip():
-                self._query(statement, ())
-        self._query(f"ALTER TABLE {self._table} ADD COLUMN IF NOT EXISTS retain_until_ms BIGINT", ())
-        self._query(f"""UPDATE {self._table}
+                query(statement, ())
+        query(f"ALTER TABLE {self._table} ADD COLUMN IF NOT EXISTS retain_until_ms BIGINT", ())
+        query(f"""UPDATE {self._table}
             SET retain_until_ms = GREATEST(expires_at_ms, completed_at_ms + {DEFAULT_SPENT_KEY_RETENTION_MS})
             WHERE status = 'succeeded' AND retain_until_ms IS NULL""", ())
-        self._query(f"CREATE INDEX IF NOT EXISTS retention_{self._table} ON {self._table}(retain_until_ms)", ())
+        query(f"CREATE INDEX IF NOT EXISTS retention_{self._table} ON {self._table}(retain_until_ms)", ())
 
     def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
               claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult:
         deadline(_now(now_ms), lease_ms, "lease_ms")
+        query = self._resolve_query()
         observed = f"COALESCE(%s::bigint, {_PG_NOW})"
         key = (scope, operation, idempotency_key)
         for _ in range(3):
-            rows = self._query(f"""INSERT INTO {self._table} AS stored (
+            rows = query(f"""INSERT INTO {self._table} AS stored (
                 scope, operation, idempotency_key, status, claim_token, input_hash, created_at_ms, lease_expires_at_ms
             ) SELECT %s, %s, %s, 'in_progress', %s, %s, observed.now_ms, observed.now_ms + %s::bigint
                 FROM (SELECT {observed} AS now_ms) AS observed
@@ -410,7 +576,7 @@ class PostgresStore:
             if rows:
                 return ClaimResult("claimed")
             fields = _SQL_FIELDS.format(receipt="receipt_json::text")
-            rows = self._query(f"""SELECT {fields}, {observed} AS now_ms FROM {self._table}
+            rows = query(f"""SELECT {fields}, {observed} AS now_ms FROM {self._table}
                 WHERE {self._key_where}""", (now_ms, *key))
             if not rows:
                 continue
@@ -430,33 +596,71 @@ class PostgresStore:
         retain = retention(ttl_ms, spent_key_retention_ms)
         deadline(_now(now_ms), retain, "spent_key_retention_ms")
         owned = (scope, operation, idempotency_key, claim_token)
-        rows = self._query(f"""WITH observed AS MATERIALIZED (SELECT COALESCE(%s::bigint, {_PG_NOW}) AS now_ms)
+        query = self._resolve_query()
+        rows = query(f"""WITH observed AS MATERIALIZED (SELECT COALESCE(%s::bigint, {_PG_NOW}) AS now_ms)
             UPDATE {self._table} SET status = 'succeeded', receipt_json = %s::jsonb, completed_at_ms = observed.now_ms,
                 expires_at_ms = observed.now_ms + %s::bigint, retain_until_ms = observed.now_ms + %s::bigint,
                 lease_expires_at_ms = NULL FROM observed WHERE {self._owned_where}
                 AND observed.now_ms BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint RETURNING idempotency_key""",
             (now_ms, _receipt_json(receipt, replay_unavailable), ttl_ms, retain, *owned, retain))
-        return bool(rows or self._query(f"""SELECT 1 FROM {self._table} WHERE {self._key_where}
+        return bool(rows or query(f"""SELECT 1 FROM {self._table} WHERE {self._key_where}
             AND status = 'succeeded' AND claim_token = %s""", owned))
 
     def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool:
-        return bool(self._query(f"DELETE FROM {self._table} WHERE {self._owned_where} RETURNING idempotency_key",
-                                (scope, operation, idempotency_key, claim_token)))
+        query = self._resolve_query()
+        return bool(query(f"DELETE FROM {self._table} WHERE {self._owned_where} RETURNING idempotency_key",
+                          (scope, operation, idempotency_key, claim_token)))
 
     def extend_lease(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
                      lease_ms: int, now_ms: int | None = None) -> bool:
         deadline(_now(now_ms), lease_ms, "lease_ms")
         now = f"COALESCE(%s::bigint, {_PG_NOW})"
-        return bool(self._query(f"""UPDATE {self._table} SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, {now} + %s::bigint)
+        query = self._resolve_query()
+        return bool(query(f"""UPDATE {self._table} SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, {now} + %s::bigint)
             WHERE {self._owned_where} AND lease_expires_at_ms > {now}
             AND {now} BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint RETURNING idempotency_key""",
             (now_ms, lease_ms, scope, operation, idempotency_key, claim_token, now_ms, now_ms, lease_ms)))
 
     def purge_expired(self, before_ms: int) -> int:
-        rows = self._query(f"""WITH deleted AS (DELETE FROM {self._table}
+        query = self._resolve_query()
+        rows = query(f"""WITH deleted AS (DELETE FROM {self._table}
             WHERE status = 'succeeded' AND receipt_json IS NOT NULL AND retain_until_ms <= %s RETURNING 1)
             SELECT count(*) FROM deleted""", (timestamp(before_ms, "before_ms"),))
         return int(rows[0][0])
+
+    def list_stuck(self, *, scope: str | None = None, operation: str | None = None,
+                   now_ms: int | None = None, limit: int = 100) -> list[StuckWriteRecord]:
+        if now_ms is not None:
+            timestamp(now_ms)
+        limit = _stuck_limit(limit)
+        where, filters = _stuck_filters(_STUCK_WHERE.format(now="observed.now_ms"), scope, operation, "%s")
+        query = self._resolve_query()
+        rows = query(f"""WITH observed AS MATERIALIZED (SELECT COALESCE(%s::bigint, {_PG_NOW}) AS now_ms)
+            SELECT {_STUCK_FIELDS} FROM {self._table}, observed
+            WHERE {where} ORDER BY created_at_ms ASC LIMIT %s""", (now_ms, *filters, limit))
+        return [_decode_stuck(row) for row in rows]
+
+    def reconcile(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+                  action: ReconcileAction, receipt: Any = _OMITTED, now_ms: int | None = None,
+                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS) -> bool:
+        _validate_reconcile(action, receipt)
+        if now_ms is not None:
+            timestamp(now_ms)
+        where = f"{self._key_where} AND input_hash = %s AND {_STUCK_WHERE.format(now='observed.now_ms')}"
+        observed = f"WITH observed AS MATERIALIZED (SELECT COALESCE(%s::bigint, {_PG_NOW}) AS now_ms)"
+        key = (scope, operation, idempotency_key, input_hash)
+        query = self._resolve_query()
+        if action == "release":
+            return bool(query(f"""{observed} DELETE FROM {self._table} USING observed WHERE {where}
+                RETURNING idempotency_key""", (now_ms, *key)))
+        retain = retention(ttl_ms, spent_key_retention_ms)
+        deadline(_now(now_ms), retain, "spent_key_retention_ms")
+        return bool(query(f"""{observed}
+            UPDATE {self._table} SET status = 'succeeded', claim_token = NULL, receipt_json = %s::jsonb,
+                completed_at_ms = observed.now_ms, expires_at_ms = observed.now_ms + %s::bigint,
+                retain_until_ms = observed.now_ms + %s::bigint, lease_expires_at_ms = NULL
+            FROM observed WHERE {where} AND observed.now_ms BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint
+            RETURNING idempotency_key""", (now_ms, _receipt_json(receipt, False), ttl_ms, retain, *key, retain)))
 
 
 def build_redis_store_key(prefix: str, scope: str, operation: str, idempotency_key: str) -> str:

@@ -73,6 +73,16 @@ async def refund_payment(payment_intent_id: str, amount_cents: int, ctx: Context
 
 See the [Python refund example](https://github.com/stackdeckhq/mcp-writes/blob/main/examples/refund-tool-py/demo.py), [SPEC.md](https://github.com/stackdeckhq/mcp-writes/blob/main/SPEC.md), and [agent retry rules](https://github.com/stackdeckhq/mcp-writes/blob/main/docs/agents.md).
 
+## Unreleased v0.2.0
+
+Pass `binding_context=` to `guard.execute`, `guard.execute_async`, `canonical_binding_json`, or `canonical_hash` to include trusted JSON context in the input hash. Omit it to keep the original hash. Python `None` binds JSON `null`. Changing the context for the same bound key returns `conflict`.
+
+The guard's `on_replay(result, input_value, ctx)` hook runs after resolving a receipt and before returning a replay. Raise to deny replay while preserving the receipt. Use `execute_async` to await an async hook.
+
+Pass `PostgresStore(client=current_connection.get)` when `current_connection` is a `ContextVar` containing a request's RLS-scoped psycopg connection. The resolver is synchronous and runs once per store operation. The caller owns tenant setup, transaction boundaries, and connection cleanup. A static psycopg connection still requires `autocommit=True`. The positional `query_fn(sql, params)` form remains available.
+
+On memory, SQLite, and PostgreSQL, call `store.list_stuck(scope=..., operation=..., limit=...)` to find expired leases and unavailable receipts. Once you confirm the outcome, pass the key and `input_hash` to `store.reconcile` with `action="complete"` and a JSON `receipt`, or `action="release"` when the effect never occurred and the old worker cannot still perform it. The return value is a boolean. Redis reconciliation is application-managed. See the [operator contract](../../SPEC.md#7-operator-reconciliation).
+
 ## License
 
 MIT. See [LICENSE](https://github.com/stackdeckhq/mcp-writes/blob/main/LICENSE).

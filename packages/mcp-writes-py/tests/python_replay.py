@@ -12,24 +12,32 @@ from stackdeck_mcp_writes import PostgresStore, RedisStore, WriteGuard, WriteSaf
 
 def replay(store, values):
     guard = WriteGuard(store=store)
+    binding_context = {"claims": [None, "refunds"], "tenant": {"id": 17, "region": "eu"}}
+    key = dict(operation="refund!", scope="tenant:é 😀", binding_context=binding_context)
+    written_hashes = []
 
     def unexpected(*_args):
         raise AssertionError("Python attempted to execute a TypeScript write")
 
     for index, value in enumerate(values):
-        replayed = guard.execute(operation="refund!", scope="tenant:é 😀", idempotency_key=f"refund!{index}",
-                                 input_value={"name": "返金", "index": index}, handler=unexpected,
+        data = {"name": "返金", "index": index}
+        replayed = guard.execute(**key, idempotency_key=f"refund!{index}", input_value=data, handler=unexpected,
                                  project_receipt=unexpected, resolve_receipt=lambda receipt, *_: receipt)
         assert replayed.replay and replayed.receipt == value and type(replayed.receipt) is type(value)
+        written = guard.execute(**key, idempotency_key=f"python!{index}", input_value=data,
+                                handler=lambda *_: value, project_receipt=lambda result, *_: result,
+                                resolve_receipt=lambda receipt, *_: receipt)
+        assert not written.replay and written.input_hash == replayed.input_hash
+        written_hashes.append(written.input_hash)
 
     try:
-        guard.execute(operation="refund!", scope="tenant:é 😀", idempotency_key="marker!",
+        guard.execute(**key, idempotency_key="marker!",
                       input_value={"name": "返金", "index": -1}, handler=unexpected)
     except WriteSafetyError as error:
         assert error.code == "replay_unavailable"
     else:
         raise AssertionError("Terminal replay marker was ignored")
-    print(f"verified {len(values)} receipts and 1 terminal marker")
+    print(json.dumps(dict(replayed=len(values), terminalMarker=True, writtenHashes=written_hashes)))
 
 
 def main():

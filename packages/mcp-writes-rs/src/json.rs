@@ -218,7 +218,24 @@ pub fn canonical_binding_json(
     scope: &str,
     input: &JsonValue,
 ) -> Result<String, WriteSafetyError> {
-    let mut out = String::from("{\"input\":");
+    canonical_binding_json_with_context(operation, scope, input, None)
+}
+
+/// Build the canonical binding envelope with optional server-supplied context.
+/// Use `None` to omit the field and `Some(&JsonValue::Null)` to bind JSON null.
+pub fn canonical_binding_json_with_context(
+    operation: &str,
+    scope: &str,
+    input: &JsonValue,
+    binding_context: Option<&JsonValue>,
+) -> Result<String, WriteSafetyError> {
+    let mut out = String::from("{");
+    if let Some(context) = binding_context {
+        out.push_str("\"bindingContext\":");
+        write_canonical(context, &mut out, 0)?;
+        out.push(',');
+    }
+    out.push_str("\"input\":");
     write_canonical(input, &mut out, 0)?;
     out.push_str(",\"operation\":");
     write_escaped_string(operation, &mut out);
@@ -234,7 +251,17 @@ pub fn canonical_hash(
     scope: &str,
     input: &JsonValue,
 ) -> Result<String, WriteSafetyError> {
-    let payload = canonical_binding_json(operation, scope, input)?;
+    canonical_hash_with_context(operation, scope, input, None)
+}
+
+/// Compute the SHA-256 digest of the canonical write binding with optional context.
+pub fn canonical_hash_with_context(
+    operation: &str,
+    scope: &str,
+    input: &JsonValue,
+    binding_context: Option<&JsonValue>,
+) -> Result<String, WriteSafetyError> {
+    let payload = canonical_binding_json_with_context(operation, scope, input, binding_context)?;
     Ok(sha256_hex(payload.as_bytes()))
 }
 

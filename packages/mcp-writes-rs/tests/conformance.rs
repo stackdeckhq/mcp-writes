@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use stackdeck_mcp_writes::{
-    canonical_binding_json, canonical_hash, canonical_json, parse_json, sha256_hex, ExecuteRequest, JsonValue, MemoryStore,
+    canonical_binding_json_with_context, canonical_hash, canonical_hash_with_context, canonical_json, parse_json,
+    sha256_hex, ExecuteRequest, JsonValue, MemoryStore,
     WriteGuard, WriteOutcome, WriteSafetyError,
 };
 
@@ -50,9 +51,10 @@ fn canonical_hash_conformance() {
         let expected_json = obj.get("expectedCanonicalJson").unwrap().as_str().unwrap();
         let expected_sha = obj.get("expectedSha256").unwrap().as_str().unwrap();
 
-        let actual_json = canonical_binding_json(op, scope, input).unwrap();
+        let context = obj.get("bindingContext");
+        let actual_json = canonical_binding_json_with_context(op, scope, input, context).unwrap();
         assert_eq!(actual_json, expected_json, "canonical JSON mismatch for {name}");
-        let actual_sha = canonical_hash(op, scope, input).unwrap();
+        let actual_sha = canonical_hash_with_context(op, scope, input, context).unwrap();
         assert_eq!(actual_sha, expected_sha, "SHA-256 mismatch for {name}");
         let parsed = parse_json(&actual_json).unwrap();
         let reserialized = canonical_json(&parsed).unwrap();
@@ -116,6 +118,7 @@ fn write_guard_conformance() {
                     dry_run,
                     intent,
                     input,
+                    binding_context: st.get("bindingContext").cloned(),
                     now_ms: Some(at_ms),
                     lease_ms: None,
                     ttl_ms: None,

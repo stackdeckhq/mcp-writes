@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "replay": {
+    "operation": "ship",
+    "scope": "tenant",
+    "idempotencyKey": "replay-check",
+    "input": {"id": 7},
+    "receipt": {"shipment": 12},
+    "resolved": {"shipment": 12, "state": "ready"},
+    "deniedCode": "forbidden",
+    "expectedEvents": ["handler", "project", "resolve", "onReplay", "resolve", "onReplay"]
+  },
+  "reconcile": {
+    "scope": "tenant",
+    "operation": "ship",
+    "nowMs": 120,
+    "claims": [
+      {"idempotencyKey": "unavailable", "inputHash": "h-terminal", "createdAtMs": 100, "leaseMs": 10, "terminalAtMs": 105},
+      {"idempotencyKey": "expired", "inputHash": "h-expired", "createdAtMs": 90, "leaseMs": 30},
+      {"idempotencyKey": "live", "inputHash": "h-live", "createdAtMs": 100, "leaseMs": 30},
+      {"idempotencyKey": "other", "inputHash": "h-other", "createdAtMs": 80, "leaseMs": 30, "operation": "other"}
+    ],
+    "expectedStuck": [
+      {"idempotencyKey": "expired", "inputHash": "h-expired", "createdAtMs": 90, "status": "in_progress", "reason": "lease_expired", "leaseExpiresAtMs": 120},
+      {"idempotencyKey": "unavailable", "inputHash": "h-terminal", "createdAtMs": 100, "status": "succeeded", "reason": "replay_unavailable", "completedAtMs": 105}
+    ],
+    "actions": [
+      {"idempotencyKey": "live", "inputHash": "h-live", "action": "release", "updated": false},
+      {"idempotencyKey": "expired", "inputHash": "wrong", "action": "release", "updated": false},
+      {"idempotencyKey": "expired", "inputHash": "h-expired", "action": "complete", "receipt": {"kind": "write_receipt", "version": 1, "value": "recovered"}, "updated": true},
+      {"idempotencyKey": "expired", "inputHash": "h-expired", "action": "release", "updated": false},
+      {"idempotencyKey": "unavailable", "inputHash": "h-terminal", "action": "release", "updated": true},
+      {"idempotencyKey": "unavailable", "inputHash": "h-terminal", "action": "release", "updated": false}
+    ]
+  }
+}

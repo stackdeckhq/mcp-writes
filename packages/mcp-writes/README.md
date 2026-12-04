@@ -98,6 +98,16 @@ registerSafeWriteTool(server, guard, {
 
 See the [refund example](https://github.com/stackdeckhq/mcp-writes/blob/main/examples/refund-tool/demo.ts), the [database example](https://github.com/stackdeckhq/mcp-writes/blob/main/examples/db-write-tool/demo.ts), [SPEC.md](https://github.com/stackdeckhq/mcp-writes/blob/main/SPEC.md), and [agent retry rules](https://github.com/stackdeckhq/mcp-writes/blob/main/docs/agents.md).
 
+## Unreleased v0.2.0
+
+Pass `bindingContext` to `guard.execute` or `canonicalHash` to include trusted JSON context in the input hash. Omitted context and `undefined` keep the original hash. JSON `null` binds a distinct value. The same key and input with changed context returns `conflict`.
+
+Pass an optional `onReplay(result, input, ctx)` to `guard.execute` if an access check needs the resolved result. The guard awaits the hook before returning a replay. Throw to block delivery while preserving the receipt.
+
+`createPostgresStore({ client })` accepts a static query client or a function that returns a client or a promise of one. For example, pass a function that retrieves an RLS-scoped connection from the current request. The adapter resolves it for each store call. Your application sets up and releases the connection. Run schema initialization separately with a privileged client.
+
+On memory, SQLite, and PostgreSQL, call `store.listStuck({ scope, operation, limit })` to see expired leases and unavailable receipts. After confirming the outcome, pass the key and `inputHash` to `store.reconcile` with `action: "complete"` and a JSON receipt, or `action: "release"` if the effect never occurred and the previous worker cannot still perform it. Read `updated` on the result. Redis reconciliation is application-managed. See the [operator contract](../../SPEC.md#7-operator-reconciliation).
+
 ## License
 
 MIT. See [LICENSE](https://github.com/stackdeckhq/mcp-writes/blob/main/LICENSE).

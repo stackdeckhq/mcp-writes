@@ -8,12 +8,15 @@
 | --- | --- | --- | --- |
 | Minimum runtime | Node 22 | Python 3.10 | Rust 1.80 on Unix or Windows |
 | Guard, canonical SHA-256, dry-run, and default JSON receipts | Yes | Yes | Yes |
+| Optional binding context | Yes | Yes | Yes |
 | Authorization, provider idempotency key, and lease extension | Yes | Yes | Yes |
+| Post-resolution replay hook | Yes | Yes | Application-managed |
 | Project and resolve compact receipts | Yes | Yes | Default receipts only |
 | Human approval hooks | Yes | Yes | Application-managed |
 | MCP adapter | MCP SDK with Zod | FastMCP, sync and async tools | Application-managed |
 | Memory store | Included | Included | Included |
 | SQLite and PostgreSQL stores | Included | Included | SQL schema constants |
+| PostgreSQL client resolver and operator reconciliation | Included | Included | Application-managed |
 | Redis store | Included | Included | Lua script and key encoding helpers |
 | Runtime package dependencies | Zero | Zero | Zero |
 
@@ -39,6 +42,13 @@ The TypeScript SQLite quick start requires Node 22.13+ for unflagged `node:sqlit
   - `WriteGuard::new(MemoryStore::new())`, `ExecuteRequest::new(operation, input)`, `JsonValue`, `WriteOutcome`, `WriteSafetyError`, `HandlerError::BeforeEffect`
   - Schema and script constants: `SQLITE_SCHEMA_SQL`, `POSTGRES_SCHEMA_SQL`, `REDIS_CLAIM_LUA`, `REDIS_COMPLETE_LUA`, `REDIS_RELEASE_LUA`, `REDIS_EXTEND_LEASE_LUA`, `build_redis_store_key`
 
+## Unreleased v0.2.0
+
+- Direct guards support `bindingContext` (TypeScript) or `binding_context` (Python and Rust). Omission preserves legacy hashes. Explicit JSON null is hashed. A changed context conflicts on the same bound key. Rust exposes `canonical_binding_json_with_context` and `canonical_hash_with_context`.
+- TypeScript and Python direct guards support `onReplay(result, input, ctx)` or `on_replay(result, input, ctx)` after receipt resolution and before returning the result.
+- PostgreSQL accepts a per-store-call client resolver through `createPostgresStore({ client: resolveClient })` or `PostgresStore(client=resolve_client)`. The caller manages tenant settings and connection or transaction lifetime.
+- Memory, SQLite, and PostgreSQL support `listStuck` / `list_stuck` and `reconcile` with `complete` and `release` in TypeScript and Python. Confirm the outcome before reconciling. Redis and Rust leave operator reconciliation to the application.
+
 ## Key files
 
 - [README](../README.md) has copy-paste quick starts, MCP server examples, and concurrency benchmark numbers.
@@ -47,3 +57,4 @@ The TypeScript SQLite quick start requires Node 22.13+ for unflagged `node:sqlit
 - [Adoption guide](SKILL.md) lists the steps, exact API signatures, and gotchas for wrapping a write tool.
 - [Examples](../examples) include runnable TypeScript and Python refund and database demos.
 - [Canonical hash vectors](../conformance/canonical-hash.json), [Redis key vectors](../conformance/redis-keys.json), and [write guard scenarios](../conformance/write-guard.json) pin the cross-language behavior.
+- [Replay and reconciliation vectors](../conformance/operator-replay.json) cover TypeScript and Python.

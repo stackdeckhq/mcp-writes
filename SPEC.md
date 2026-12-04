@@ -1,6 +1,7 @@
 # StackDeck MCP Writes specification
 
 Version 1 defines how a tool binds a write to an idempotency key and replays the receipt.
+The optional binding context, replay hook, request-scoped PostgreSQL client, and operator APIs are planned for v0.2.0.
 
 ## 1. Language support
 
@@ -8,12 +9,15 @@ Version 1 defines how a tool binds a write to an idempotency key and replays the
 | --- | --- | --- | --- |
 | Minimum runtime | Node 22 | Python 3.10 | Rust 1.80 on Unix or Windows |
 | Guard, canonical SHA-256, dry-run, and default JSON receipts | Yes | Yes | Yes |
+| Optional binding context | Yes | Yes | Yes |
 | Authorization, provider idempotency key, and lease extension | Yes | Yes | Yes |
+| Post-resolution replay hook | Yes | Yes | Application-managed |
 | Project and resolve compact receipts | Yes | Yes | Default receipts only |
 | Human approval hooks | Yes | Yes | Application-managed |
 | MCP adapter | MCP SDK with Zod | FastMCP, sync and async tools | Application-managed |
 | Memory store | Included | Included | Included |
 | SQLite and PostgreSQL stores | Included | Included | SQL schema constants |
+| PostgreSQL client resolver and operator reconciliation | Included | Included | Application-managed |
 | Redis store | Included | Included | Lua script and key encoding helpers |
 | Runtime package dependencies | Zero | Zero | Zero |
 
@@ -39,6 +43,10 @@ Hash the canonical UTF-8 JSON envelope with SHA-256. Encode the digest as 64 low
 ```
 
 The guard captures a plain JSON snapshot before any asynchronous step. Authorize, preview, approval, and handler callbacks receive the same snapshot. Rust owns the input and borrows it immutably during callbacks.
+
+An application may supply extra server-controlled context through `bindingContext` (TypeScript) or `binding_context` (Python and Rust) on a direct guard call. Add the field as `bindingContext` in the v1 envelope and canonicalize it using the same rules as the business input. Each value has its own 128-container depth limit. Omit the field when absent (including top-level `undefined` in TypeScript). Explicit JSON `null` is hashed; use `None` in Python or `Some(JsonValue::Null)` on a Rust request to include it. Nested `undefined` in TypeScript is invalid. Object key order has no effect.
+
+Binding context is outside the MCP argument envelope. The tuple and provider key still use `scope`, `operation`, and `idempotency_key`. A valid retry must supply the same context as the original write. Adding, removing, or changing the context while the same tuple is bound returns `conflict`.
 
 - Objects require string keys and plain JSON values. Arrays require values at every index. The guard rejects custom serialization, accessors, undefined values, holes, and cycles. Business input may nest up to 128 array or object containers. The binding envelope is outside that limit.
 - Sort keys by Unicode code point in ascending order. This v1 key ordering places BMP characters before astral characters. Leave Unicode text intact and reject unpaired surrogates.
@@ -69,7 +77,11 @@ The scripts store receipt JSON in an opaque UTF-8 hash field. They inspect recor
 
 ### SQL receipt details
 
-Initialize the store before handling requests. SQLite store calls use a connection outside application transactions. PostgreSQL calls require independently committed statements. The PostgreSQL adapter reads `receipt_json::text` and parses it once. SQL `NULL` marks a missing receipt. JSON `null` and the JSON strings `"null"` and `"refund_1"` are replayable values. PostgreSQL JSONB restricts some string code points, including U+0000. Project those results to a receipt ID.
+Initialize the store before handling requests. SQLite store calls use a connection outside application transactions. With a static PostgreSQL client, use independently committed statements. With a resolver, the adapter resolves one client per store operation and uses it for every query in that operation. The application owns connection lifetime, tenant setup, and transaction boundaries. For a database-only effect, commit the business write and receipt together. For an external effect, commit claims separately so a rollback cannot clear a claim after an external write.
+
+For PostgreSQL row-level security (RLS), set tenant context from verified identity on the resolved connection. Use a non-owner role without `BYPASSRLS`. Write the policy to deny reads and writes when tenant context is missing. Use transaction-local settings or reset tenant state before reusing a connection. Initialize the schema with a separate privileged client.
+
+The PostgreSQL adapter reads `receipt_json::text` and parses it once. SQL `NULL` marks a missing receipt. JSON `null` and the JSON strings `"null"` and `"refund_1"` are replayable values. PostgreSQL JSONB restricts some string code points, including U+0000. Project those results to a receipt ID.
 
 ## 5. Guard and provider behavior
 
@@ -80,6 +92,7 @@ Initialize the store before handling requests. SQLite store calls use a connecti
 - After the handler returns, the guard makes up to three completion attempts for store exceptions. If the store cannot confirm completion, return `outcome_unknown`. A superseded claim token yields `outcome_unknown` with reason `lease_lost`. Keep the claim in either case for reconciliation.
 - Python's `execute_async` waits for receipt projection and completion to settle before propagating caller cancellation. It awaits asynchronous store methods and runs synchronous store I/O in worker threads.
 - TypeScript and Python accept receipt projection and resolution as a pair. A projection failure after a successful handler writes only the terminal marker, then returns `replay_unavailable`. A resolver failure also returns `replay_unavailable`. It preserves the original receipt. The default JSON receipt has the shape `{"kind":"write_receipt","version":1,"value":...}`.
+- On a direct TypeScript or Python guard call, `onReplay(result, input, context)` or `on_replay(result, input, context)` runs after successful receipt resolution and before delivering the result. Use it for checks that need resolved data. A thrown error blocks delivery and preserves the receipt. The hook is skipped on fresh execution, preview, and failed receipt resolution. Python async callbacks require `execute_async`.
 
 ## 6. Error behavior
 
@@ -98,3 +111,13 @@ MCP adapters signal write errors with the protocol's tool error flag. The error 
 | `outcome_unknown` | 500 | false | The write may have run. Reconcile with the provider or database before retrying. |
 
 An unexpected callback exception outside execution may reach the MCP caller as `handler_error` with a correlation ID and `retryable: false`. Data from exception messages stays server-side.
+
+## 7. Operator reconciliation
+
+TypeScript and Python memory, SQLite, and PostgreSQL stores expose `listStuck` / `list_stuck` and `reconcile`. For Redis and Rust, the application handles operator reconciliation.
+
+- List returns expired in-progress leases (`lease_expired`) and succeeded rows with terminal unavailable markers (`replay_unavailable`). It returns keys, hashes, status, reasons, and timestamps. It omits claim tokens and receipts. Results are oldest first by creation time, with optional scope and operation filters. The limit defaults to 100 and accepts 1 through 1000.
+- Reconcile changes a row only when its key and input hash match and it is still stuck. `complete` replaces the stuck state with a confirmed JSON receipt, clears the old claim token, and starts a new receipt and retention window at reconciliation time. `release` removes the binding so the next call may claim it. A missing, mismatched, live, or replayable row leaves the store unchanged.
+- Restrict calls to authorized operators. Confirm the outcome through the provider or database. Use `complete` for a confirmed effect with a recoverable receipt. Use `release` only after confirming that no effect occurred and that the original worker can no longer perform it.
+
+See [replay and reconciliation vectors](conformance/operator-replay.json).

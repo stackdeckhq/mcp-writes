@@ -189,12 +189,15 @@ async def refund_payment(payment_intent_id: str, amount_cents: int, ctx: Context
 | --- | --- | --- | --- |
 | Minimum runtime | Node 22 | Python 3.10 | Rust 1.80 on Unix or Windows |
 | Guard, canonical SHA-256, dry-run, and default JSON receipts | Yes | Yes | Yes |
+| Optional binding context | Yes | Yes | Yes |
 | Authorization, provider idempotency key, and lease extension | Yes | Yes | Yes |
+| Post-resolution replay hook | Yes | Yes | Application-managed |
 | Project and resolve compact receipts | Yes | Yes | Default receipts only |
 | Human approval hooks | Yes | Yes | Application-managed |
 | MCP adapter | MCP SDK with Zod | FastMCP, sync and async tools | Application-managed |
 | Memory store | Included | Included | Included |
 | SQLite and PostgreSQL stores | Included | Included | SQL schema constants |
+| PostgreSQL client resolver and operator reconciliation | Included | Included | Application-managed |
 | Redis store | Included | Included | Lua script and key encoding helpers |
 | Runtime package dependencies | Zero | Zero | Zero |
 
@@ -211,6 +214,12 @@ The TypeScript Redis store accepts a `RedisEvalClient` with `eval(script, keys, 
 Return plain JSON values from handlers (no raw SDK objects with non-enumerable properties, custom prototypes, dataclasses, or Pydantic models), or supply both `projectReceipt`/`resolveReceipt` (`project_receipt`/`resolve_receipt` in Python). The default receipt window is 24 hours. A key with a saved receipt remains spent for seven days from completion. During that period an expired receipt returns `expired`. An uncertain write returns `outcome_unknown` and keeps its binding even after the lease expires. When the store saves a terminal marker, later calls return `replay_unavailable`. If a handler fails before attempting any side effect, signal it with `PreEffectError` in TypeScript or Python. In Rust, use `execute_with_pre_effect` and return `HandlerError::BeforeEffect(error)`.
 
 See the [specification](SPEC.md), [agent retry rules](docs/agents.md), [llms.txt](docs/llms.txt), and [SKILL.md](docs/SKILL.md).
+
+## Unreleased v0.2.0
+
+Direct guards can bind extra server-controlled JSON context to the input hash in TypeScript, Python, and Rust. Omit the context to keep the original hash. Explicit JSON `null` is a binding value. Changing context on a spent key returns `conflict`.
+
+TypeScript and Python add a replay hook for access checks that need the resolved result. PostgreSQL stores can resolve a request's database connection at call time, including a connection configured for tenant row-level security. Memory, SQLite, and PostgreSQL stores can list and reconcile stuck writes. See the [TypeScript guide](packages/mcp-writes/README.md), [Python guide](packages/mcp-writes-py/README.md), and [Rust guide](packages/mcp-writes-rs/README.md).
 
 ## Concurrency stress and overhead
 

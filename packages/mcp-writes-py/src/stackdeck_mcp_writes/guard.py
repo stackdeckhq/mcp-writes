@@ -13,17 +13,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any, TypedDict, get_origin, get_type_hints
 
-from .canonical import canonical_json, hash_snapshot, snapshot_json, validate_idempotency_key
+from .canonical import _OMITTED, canonical_json, hash_snapshot, snapshot_binding_context, snapshot_json, validate_idempotency_key
 from .errors import PreEffectError, WriteSafetyError, WriteToolError
 from .stores import AsyncWriteStore, SqliteStore, WriteStore
-from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, current_ms, deadline, duration, retention
+from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, current_ms, deadline, duration, retention
 
 DEFAULT_LEASE_MS = 30_000
-DEFAULT_TTL_MS = 86_400_000
 DEFAULT_SCOPE = "default"
 
 ToolHook = Callable[[Any, "WriteContext"], Any]
 ReceiptHook = Callable[[Any, Any, "WriteContext"], Any]
+ReplayHook = Callable[[Any, Any, "WriteContext"], None | Awaitable[None]]
 
 
 def _default_generate_id(prefix: str) -> str:
@@ -316,11 +316,13 @@ class WriteGuard:
         lease_ms: int | None = None, ttl_ms: int | None = None, spent_key_retention_ms: int | None = None,
         preview: ToolHook | None = None, authorize: ToolHook | None = None, approval: ApprovalHook | None = None,
         project_receipt: ReceiptHook | None = None, resolve_receipt: ReceiptHook | None = None,
+        binding_context: Any = _OMITTED, on_replay: ReplayHook | None = None,
     ) -> WriteOutcome:
         return _drive_sync(self._flow(operation=operation, input_value=snapshot_json(input_value), handler=handler,
             scope=scope, idempotency_key=idempotency_key, dry_run=dry_run, intent=intent, lease_ms=lease_ms,
             ttl_ms=ttl_ms, spent_key_retention_ms=spent_key_retention_ms, preview=preview, authorize=authorize,
-            approval=approval, project_receipt=project_receipt, resolve_receipt=resolve_receipt))
+            approval=approval, project_receipt=project_receipt, resolve_receipt=resolve_receipt,
+            binding_context=snapshot_binding_context(binding_context), on_replay=on_replay))
 
     def execute_async(
         self, *, operation: str, input_value: Any, handler: ToolHook, scope: str = DEFAULT_SCOPE,
@@ -328,11 +330,13 @@ class WriteGuard:
         lease_ms: int | None = None, ttl_ms: int | None = None, spent_key_retention_ms: int | None = None,
         preview: ToolHook | None = None, authorize: ToolHook | None = None, approval: ApprovalHook | None = None,
         project_receipt: ReceiptHook | None = None, resolve_receipt: ReceiptHook | None = None,
+        binding_context: Any = _OMITTED, on_replay: ReplayHook | None = None,
     ) -> Coroutine[Any, Any, WriteOutcome]:
         return _drive_async(self._flow(operation=operation, input_value=snapshot_json(input_value), handler=handler,
             scope=scope, idempotency_key=idempotency_key, dry_run=dry_run, intent=intent, lease_ms=lease_ms,
             ttl_ms=ttl_ms, spent_key_retention_ms=spent_key_retention_ms, preview=preview, authorize=authorize,
-            approval=approval, project_receipt=project_receipt, resolve_receipt=resolve_receipt, async_mode=True))
+            approval=approval, project_receipt=project_receipt, resolve_receipt=resolve_receipt, async_mode=True,
+            binding_context=snapshot_binding_context(binding_context), on_replay=on_replay))
 
     def _flow(
         self, *, operation: str, input_value: Any, handler: ToolHook, scope: str,
@@ -340,6 +344,7 @@ class WriteGuard:
         ttl_ms: int | None, spent_key_retention_ms: int | None, preview: ToolHook | None,
         authorize: ToolHook | None, approval: ApprovalHook | None, project_receipt: ReceiptHook | None,
         resolve_receipt: ReceiptHook | None, async_mode: bool = False, offload_handler: bool = False,
+        binding_context: Any = _OMITTED, on_replay: ReplayHook | None = None,
     ) -> Generator[Any, Any, WriteOutcome]:
         store_call = _store_call_async if async_mode else _store_call
         if not isinstance(operation, str) or not operation.strip() or not isinstance(scope, str) or not scope.strip():
@@ -362,7 +367,7 @@ class WriteGuard:
 
         checked_time(now_override())
         key = None if dry_run and idempotency_key is None else validate_idempotency_key(idempotency_key)
-        input_hash = hash_snapshot(operation, scope, input_value)
+        input_hash = hash_snapshot(operation, scope, input_value, binding_context)
         context = WriteContext(operation=operation, scope=scope, correlation_id=self._generate_id("corr"),
                                input_hash=input_hash, idempotency_key=key, intent=intent,
                                provider_key=None if key is None else _binding_key("mcpw_", scope, operation, key))
@@ -407,6 +412,8 @@ class WriteGuard:
                 result = receipt["value"]
             else:
                 raise _replay_unavailable()
+            if on_replay is not None:
+                yield on_replay(result, input_value, context)
             return WriteOutcome(**outcome, dry_run=False, replay=True, result=result, receipt=receipt)
         if claim.outcome != "claimed":
             raise WriteSafetyError("store_error", "Idempotency store returned an invalid claim.")

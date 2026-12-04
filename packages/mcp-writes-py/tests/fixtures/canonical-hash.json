@@ -2,6 +2,41 @@
   "version": 1,
   "cases": [
     {
+      "name": "binding_context_nested",
+      "operation": "ship",
+      "scope": "tenant",
+      "input": {"id": 7},
+      "bindingContext": {"z": [null, {"b": 2, "a": 1}], "a": {"region": "eu", "enabled": true}},
+      "expectedCanonicalJson": "{\"bindingContext\":{\"a\":{\"enabled\":true,\"region\":\"eu\"},\"z\":[null,{\"a\":1,\"b\":2}]},\"input\":{\"id\":7},\"operation\":\"ship\",\"scope\":\"tenant\",\"version\":1}",
+      "expectedSha256": "dce69b5adc54568343f339db553bc210b14b418e9e3396a98c40466a625b53fc"
+    },
+    {
+      "name": "binding_context_different_key_order",
+      "operation": "ship",
+      "scope": "tenant",
+      "input": {"id": 7},
+      "bindingContext": {"a": {"enabled": true, "region": "eu"}, "z": [null, {"a": 1, "b": 2}]},
+      "expectedCanonicalJson": "{\"bindingContext\":{\"a\":{\"enabled\":true,\"region\":\"eu\"},\"z\":[null,{\"a\":1,\"b\":2}]},\"input\":{\"id\":7},\"operation\":\"ship\",\"scope\":\"tenant\",\"version\":1}",
+      "expectedSha256": "dce69b5adc54568343f339db553bc210b14b418e9e3396a98c40466a625b53fc"
+    },
+    {
+      "name": "binding_context_explicit_null",
+      "operation": "ship",
+      "scope": "tenant",
+      "input": {"id": 7},
+      "bindingContext": null,
+      "expectedCanonicalJson": "{\"bindingContext\":null,\"input\":{\"id\":7},\"operation\":\"ship\",\"scope\":\"tenant\",\"version\":1}",
+      "expectedSha256": "7409c7e47dbe738b745303b6388ad07869d6eff0b81fbb7cf54547db2092fde8"
+    },
+    {
+      "name": "binding_context_omitted",
+      "operation": "ship",
+      "scope": "tenant",
+      "input": {"id": 7},
+      "expectedCanonicalJson": "{\"input\":{\"id\":7},\"operation\":\"ship\",\"scope\":\"tenant\",\"version\":1}",
+      "expectedSha256": "5734a71a3443f0c79f45967f2a689d8f38516ed0563b721422901a6043357260"
+    },
+    {
       "name": "ecmascript_number_boundaries",
       "operation": "numbers",
       "scope": "test",

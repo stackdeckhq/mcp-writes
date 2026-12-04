@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "vitest";
 import { fileURLToPath } from "node:url";
 import {
@@ -10,8 +11,11 @@ import {
   canonicalJson,
   createWriteGuard,
   isWriteSafetyError,
+  WriteSafetyError,
 } from "../src/index.ts";
+import type { ReconcileInput, StuckWriteRecord, WriteSafetyErrorCode } from "../src/index.ts";
 import { createMemoryStore } from "../src/stores/memory.ts";
+import { createSqliteStore } from "../src/stores/sqlite.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const conformanceDir = resolve(here, "../../../conformance");
@@ -21,6 +25,7 @@ interface CanonicalCase {
   operation: string;
   scope: string;
   input: unknown;
+  bindingContext?: unknown;
   expectedCanonicalJson: string;
   expectedSha256: string;
 }
@@ -49,6 +54,7 @@ interface ScenarioStep {
   dryRun?: boolean;
   intent?: string;
   input: unknown;
+  bindingContext?: unknown;
   previewResult?: unknown;
   handlerResult?: unknown;
   handlerThrows?: string;
@@ -76,11 +82,104 @@ const guardFile = JSON.parse(
   readFileSync(resolve(conformanceDir, "write-guard.json"), "utf8"),
 ) as WriteGuardFile;
 
+const operatorFile = JSON.parse(
+  readFileSync(resolve(conformanceDir, "operator-replay.json"), "utf8"),
+) as {
+  replay: {
+    scope: string; operation: string; idempotencyKey: string; input: unknown; receipt: unknown;
+    resolved: unknown; deniedCode: WriteSafetyErrorCode; expectedEvents: string[];
+  };
+  reconcile: {
+    scope: string; operation: string; nowMs: number;
+    claims: {
+      idempotencyKey: string; inputHash: string; createdAtMs: number;
+      leaseMs: number; operation?: string; terminalAtMs?: number;
+    }[];
+    expectedStuck: Omit<StuckWriteRecord, "scope" | "operation">[];
+    actions: (ReconcileInput & { updated: boolean })[];
+  };
+};
+
+test("conformance: replay hook observes the resolved result before delivery", async () => {
+  const vector = operatorFile.replay;
+  const events: string[] = [];
+  const guard = createWriteGuard({ store: createMemoryStore() });
+  const inputHash = await canonicalHash({ operation: vector.operation, scope: vector.scope, input: vector.input });
+  let allowed = false;
+  const options = {
+    scope: vector.scope, operation: vector.operation, idempotencyKey: vector.idempotencyKey, input: vector.input,
+    handler: () => { events.push("handler"); return "original result"; },
+    projectReceipt: () => { events.push("project"); return vector.receipt; },
+    resolveReceipt: (receipt: unknown) => {
+      events.push("resolve");
+      assert.deepEqual(receipt, vector.receipt);
+      return vector.resolved;
+    },
+    onReplay: async (result: unknown, input: unknown, ctx: { inputHash: string }) => {
+      await Promise.resolve();
+      events.push("onReplay");
+      assert.deepEqual(result, vector.resolved);
+      assert.deepEqual(input, vector.input);
+      assert.equal(ctx.inputHash, inputHash);
+      if (!allowed) throw new WriteSafetyError(vector.deniedCode, "denied");
+    },
+  };
+  const original = await guard.execute(options);
+  assert.equal(original.replay, false);
+  await assert.rejects(guard.execute(options), { code: vector.deniedCode });
+  allowed = true;
+  const replay = await guard.execute(options);
+  assert.equal(replay.dryRun, false);
+  assert.equal(replay.replay, true);
+  assert.deepEqual(replay.result, vector.resolved);
+  assert.deepEqual(events, vector.expectedEvents);
+});
+
+test.each(["memory", "sqlite"])("conformance: operator reconciliation in %s", async (backend) => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const sqlite = createSqliteStore({ db });
+    const store = backend === "memory" ? createMemoryStore() : sqlite;
+    if (store === sqlite) sqlite.init();
+    const vector = operatorFile.reconcile;
+    const key = { scope: vector.scope, operation: vector.operation };
+    const nowMs = vector.nowMs;
+    for (const claim of vector.claims) {
+      const owned = { ...key, operation: claim.operation ?? key.operation, idempotencyKey: claim.idempotencyKey, claimToken: "owner" };
+      await store.claim({ ...owned, inputHash: claim.inputHash, nowMs: claim.createdAtMs, leaseMs: claim.leaseMs });
+      if (claim.terminalAtMs !== undefined) {
+        await store.complete({ ...owned, nowMs: claim.terminalAtMs, ttlMs: 100, receipt: null, replayUnavailable: true });
+      }
+    }
+    const listed = await store.listStuck({ ...key, nowMs });
+    assert.deepEqual(listed, vector.expectedStuck.map((row) => ({ ...key, ...row })));
+    assert.deepEqual(await store.listStuck({ ...key, nowMs, limit: 1 }), listed.slice(0, 1));
+    for (const { updated, ...action } of vector.actions) {
+      assert.equal((await store.reconcile({ ...action, ...key, nowMs })).updated, updated);
+    }
+    assert.deepEqual(await store.listStuck({ ...key, nowMs }), []);
+    const expired = { ...key, idempotencyKey: "expired" };
+    const completed = await store.claim({ ...expired, inputHash: "h-expired", claimToken: "next", nowMs, leaseMs: 10 });
+    assert.equal(completed.outcome, "existing");
+    assert.deepEqual(completed.record.receipt, { kind: "write_receipt", version: 1, value: "recovered" });
+    assert.equal((await store.complete({ ...expired, claimToken: "owner", nowMs, ttlMs: 100, receipt: "stale" })).updated, false);
+    const released = await store.claim({
+      ...key, idempotencyKey: "unavailable", inputHash: "h-terminal", claimToken: "next", nowMs, leaseMs: 10,
+    });
+    assert.equal(released.outcome, "claimed");
+  } finally {
+    db.close();
+  }
+});
+
 test("canonical JSON rejects values without a plain JSON representation", () => {
   for (const input of [undefined, Array(2), { nested: undefined }, new Date(), "\ud800", { toJSON: () => null }]) {
     assert.throws(() => canonicalBindingJson({ input, operation: "write", scope: "test" }), { code: "validation" });
   }
   assert.throws(() => canonicalJson({ "\udfff": 1 }), { code: "validation" });
+  assert.throws(() => canonicalBindingJson({
+    operation: "write", scope: "test", input: null, bindingContext: { nested: undefined },
+  }), { code: "validation" });
 });
 
 describe("conformance: canonical-hash.json", () => {
@@ -90,6 +189,7 @@ describe("conformance: canonical-hash.json", () => {
         operation: item.operation,
         scope: item.scope,
         input: item.input,
+        bindingContext: item.bindingContext,
       });
       assert.equal(actualJson, item.expectedCanonicalJson);
 
@@ -97,6 +197,7 @@ describe("conformance: canonical-hash.json", () => {
         operation: item.operation,
         scope: item.scope,
         input: item.input,
+        bindingContext: item.bindingContext,
       });
       assert.equal(actualHash, item.expectedSha256);
       const parsed: unknown = JSON.parse(actualJson);
@@ -144,6 +245,7 @@ describe("conformance: write-guard.json", () => {
             dryRun: step.dryRun,
             intent: step.intent,
             input: step.input,
+            bindingContext: step.bindingContext,
             preview,
             handler: () => {
               handlerCalls += 1;
@@ -179,6 +281,7 @@ describe("conformance: write-guard.json", () => {
               dryRun: step.dryRun,
               intent: step.intent,
               input: step.input,
+              bindingContext: step.bindingContext,
               preview,
               handler: () => {
                 handlerCalls += 1;
