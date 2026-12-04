@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (for example v0.1.0)
+        required: true
+        default: v0.1.0
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release-checks:
+    name: Check all packages before publishing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.34.5
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Check tag and package versions
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import tomllib
+
+          npm_version = json.loads(Path("packages/mcp-writes/package.json").read_text())["version"]
+          py_version = tomllib.loads(Path("packages/mcp-writes-py/pyproject.toml").read_text())["project"]["version"]
+          rs_version = tomllib.loads(Path("packages/mcp-writes-rs/Cargo.toml").read_text())["package"]["version"]
+          tag = os.environ["TAG"]
+          if not (npm_version == py_version == rs_version) or tag != f"v{npm_version}":
+              raise SystemExit(f"Version mismatch: tag={tag} npm={npm_version} py={py_version} rs={rs_version}")
+          PY
+
+      - name: Check commit is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::The release commit is not on main."
+            exit 1
+          fi
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Gate
+        run: pnpm gate
+
+  publish-npm:
+    name: Publish npm package
+    needs: release-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.34.5
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Check if version is already on npm
+        id: check
+        run: |
+          version="$(node -p 'require("./packages/mcp-writes/package.json").version')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if npm view "@stackdeck/mcp-writes@$version" version > /dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "@stackdeck/mcp-writes@$version is already published on npm."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install, build, pack, and publish with trusted publishing
+        if: steps.check.outputs.published != 'true'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir packages/mcp-writes run prepublishOnly
+          mkdir -p "$RUNNER_TEMP/pack"
+          pnpm --dir packages/mcp-writes pack --pack-destination "$RUNNER_TEMP/pack"
+          npm publish "$RUNNER_TEMP"/pack/*.tgz --provenance --access public
+
+  publish-pypi:
+    name: Publish Python package
+    needs: [release-checks, publish-npm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Build, check metadata, and smoke test wheel and sdist
+        run: |
+          work="$RUNNER_TEMP/mcp-writes-python"
+          mkdir -p "$work"
+          python -B -m unittest discover -s packages/mcp-writes-py/tests -v
+          python -m pip install --disable-pip-version-check build==1.3.0 twine==6.2.0
+          cp -R packages/mcp-writes-py "$work/source"
+          python -B -m build --outdir "$work/dist" "$work/source"
+          python -B -m twine check --strict "$work"/dist/*
+          mkdir -p "$work/unpacked"
+          tar -xzf "$work"/dist/stackdeck_mcp_writes-*.tar.gz -C "$work/unpacked" --strip-components=1
+          PYTHONPATH="$work/unpacked/src" python -B -m unittest discover -s "$work/unpacked/tests" -v
+          python -B -m venv "$work/venv"
+          "$work/venv/bin/python" -B -m pip install --no-index --no-deps "$work"/dist/*.whl
+          "$work/venv/bin/python" -I -B -c "from stackdeck_mcp_writes import MemoryStore, WriteGuard; g = WriteGuard(store=MemoryStore()); assert g.execute(operation='op', idempotency_key='k', input_value={'a': 1}, handler=lambda d, c: d).replay is False"
+
+      - name: Publish with trusted publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: ${{ runner.temp }}/mcp-writes-python/dist/
+          attestations: true
+
+  github-release:
+    name: Create the GitHub release
+    needs: [publish-npm, publish-pypi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      contents: write
+    steps:
+      - name: Create the release with generated notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists."
+            exit 0
+          fi
+          gh release create "$TAG" --verify-tag --generate-notes
