@@ -1,6 +1,6 @@
 import { canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateIdempotencyKey } from "./canonical.ts";
 import { PreEffectError, WriteSafetyError, isWriteSafetyError } from "./errors.ts";
-import { DEFAULT_SPENT_KEY_RETENTION_MS, deadline, duration, retention } from "./time.ts";
+import { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, deadline, duration, retention } from "./time.ts";
 import type {
   ApprovalCheckInput,
   ApprovalHook,
@@ -16,7 +16,6 @@ import type {
 } from "./types.ts";
 
 const DEFAULT_LEASE_MS = 30_000;
-const DEFAULT_TTL_MS = 86_400_000;
 const DEFAULT_SCOPE = "default";
 
 function defaultGenerateId(prefix: string): string {
@@ -136,6 +135,7 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
       assertNonEmptyString(scope, "scope");
       assertReceiptHooks(projectReceipt, resolveReceipt);
       const input = snapshotJson(options.input);
+      const bindingContext = options.bindingContext === undefined ? undefined : snapshotJson(options.bindingContext);
       if (options.dryRun !== undefined && typeof options.dryRun !== "boolean") {
         throw new WriteSafetyError("validation", "dryRun must be a boolean.", { details: { field: "dryRun" } });
       }
@@ -152,7 +152,12 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
       };
       checkTimes(clock?.() ?? Date.now());
       const correlationId = generateId("corr");
-      const inputHash = await hashSnapshot({ operation, scope, input });
+      const inputHash = await hashSnapshot({
+        operation,
+        scope,
+        input,
+        ...(bindingContext === undefined ? {} : { bindingContext }),
+      });
       const providerKey = idempotencyKey === undefined
         ? undefined
         : `mcpw_${await hashCanonicalJson(canonicalJson([scope, operation, idempotencyKey]))}`;
@@ -210,6 +215,9 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
           result = receipt.value as R;
         } else {
           throw replayUnavailable();
+        }
+        if (options.onReplay) {
+          await options.onReplay(result, input, context);
         }
         return { ok: true, dryRun: false, replay: true, result, receipt, correlationId, inputHash };
       }

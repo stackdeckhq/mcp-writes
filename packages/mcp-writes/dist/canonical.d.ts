@@ -9,6 +9,7 @@ export interface CanonicalBindingInput {
     operation: string;
     scope: string;
     input: unknown;
+    bindingContext?: unknown;
 }
 /** Canonical JSON envelope bound to an idempotency key (SPEC.md section 3). */
 export declare function canonicalBindingJson(binding: CanonicalBindingInput): string;

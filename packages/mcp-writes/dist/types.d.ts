@@ -66,6 +66,42 @@ export interface WriteStore {
     release(input: ReleaseInput): Promise<ReleaseResult>;
     extendLease(input: ExtendLeaseInput): Promise<boolean>;
 }
+export type StuckReason = "lease_expired" | "replay_unavailable";
+export interface StuckWriteRecord extends StoreKey {
+    status: "in_progress" | "succeeded";
+    reason: StuckReason;
+    inputHash: string;
+    createdAtMs: number;
+    leaseExpiresAtMs?: number;
+    completedAtMs?: number;
+}
+export interface ListStuckOptions {
+    scope?: string | undefined;
+    operation?: string | undefined;
+    nowMs?: number | undefined;
+    limit?: number | undefined;
+}
+export interface ReconcileCompleteInput extends StoreKey {
+    action: "complete";
+    inputHash: string;
+    receipt: unknown;
+    ttlMs?: number | undefined;
+    spentKeyRetentionMs?: number | undefined;
+    nowMs?: number | undefined;
+}
+export interface ReconcileReleaseInput extends StoreKey {
+    action: "release";
+    inputHash: string;
+    nowMs?: number | undefined;
+}
+export type ReconcileInput = ReconcileCompleteInput | ReconcileReleaseInput;
+export interface ReconcileResult {
+    updated: boolean;
+}
+export interface ReconcilableWriteStore extends WriteStore {
+    listStuck(options?: ListStuckOptions): Promise<StuckWriteRecord[]>;
+    reconcile(input: ReconcileInput): Promise<ReconcileResult>;
+}
 export interface DefaultWriteReceipt<T = unknown> {
     kind: "write_receipt";
     version: 1;
@@ -145,10 +181,14 @@ export type ExecuteWriteOptions<I, R, P = unknown, Receipt = unknown> = ReceiptH
     dryRun?: boolean | undefined;
     intent?: string | undefined;
     input: I;
+    /** Extra canonical JSON context folded into inputHash without splitting the key namespace. */
+    bindingContext?: unknown;
     leaseMs?: number | undefined;
     ttlMs?: number | undefined;
     spentKeyRetentionMs?: number | undefined;
     authorize?: ((input: I, ctx: WriteContext) => Promise<boolean> | boolean) | undefined;
+    /** Runs after receipt resolution and before returning a replay result (for example, current access rechecks). */
+    onReplay?: ((result: R, input: I, ctx: WriteContext) => Promise<void> | void) | undefined;
     preview?: ((input: I, ctx: WriteContext) => Promise<P> | P) | undefined;
     approval?: ApprovalHook | undefined;
     handler: (input: I, ctx: HandlerWriteContext) => Promise<R> | R;

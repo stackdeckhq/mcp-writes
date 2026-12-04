@@ -18,7 +18,7 @@ export type {
   WriteSafetyErrorPayload,
 } from "./errors.ts";
 export { createWriteGuard } from "./guard.ts";
-export { DEFAULT_SPENT_KEY_RETENTION_MS } from "./time.ts";
+export { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS } from "./time.ts";
 export type {
   ApprovalCheckInput,
   ApprovalCheckOutcome,
@@ -35,12 +35,20 @@ export type {
   ExtendLeaseInput,
   ExecuteWriteOptions,
   HandlerWriteContext,
+  ListStuckOptions,
   ReceiptHooks,
+  ReconcilableWriteStore,
+  ReconcileCompleteInput,
+  ReconcileInput,
+  ReconcileReleaseInput,
+  ReconcileResult,
   InProgressRecord,
   ReleaseInput,
   ReleaseResult,
   StoreKey,
   StoreRecord,
+  StuckReason,
+  StuckWriteRecord,
   SucceededRecord,
   WriteContext,
   WriteGuard,

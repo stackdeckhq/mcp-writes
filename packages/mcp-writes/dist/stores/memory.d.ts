@@ -1,5 +1,5 @@
-import type { StoreKey, StoreRecord, WriteStore } from "../types.ts";
-export interface MemoryWriteStore extends WriteStore {
+import type { ReconcilableWriteStore, StoreKey, StoreRecord } from "../types.ts";
+export interface MemoryWriteStore extends ReconcilableWriteStore {
     /** Number of stored records, useful in tests. */
     size(): number;
     /** Inspect a stored record by key, useful in tests. */

@@ -96,7 +96,11 @@ export function canonicalJson(value) {
 }
 /** Canonical JSON envelope bound to an idempotency key (SPEC.md section 3). */
 export function canonicalBindingJson(binding) {
-    return serializeBinding({ ...binding, input: snapshotJson(binding.input) });
+    return serializeBinding({
+        ...binding,
+        input: snapshotJson(binding.input),
+        ...(binding.bindingContext === undefined ? {} : { bindingContext: snapshotJson(binding.bindingContext) }),
+    });
 }
 function bytesToHex(bytes) {
     let out = "";
@@ -118,6 +122,7 @@ function serializeBinding(binding) {
         version: 1,
         operation: copyJson(binding.operation, new Set()),
         scope: copyJson(binding.scope, new Set()),
+        ...(binding.bindingContext === undefined ? {} : { bindingContext: binding.bindingContext }),
         input: binding.input,
     });
 }

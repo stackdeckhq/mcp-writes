@@ -1,6 +1,6 @@
 import { WriteSafetyError } from "../errors.js";
-import { DEFAULT_SPENT_KEY_RETENTION_MS, deadline, retention, timestamp } from "../time.js";
-import { serializeReceipt, sqlClaimRecord } from "./sql-record.js";
+import { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, deadline, retention, timestamp } from "../time.js";
+import { parseStuckLimit, serializeReceipt, sqlClaimRecord, sqlStuckRecord } from "./sql-record.js";
 const TABLE_NAME_PATTERN = /^[a-z_][a-z0-9_]{0,62}(?![\s\S])/;
 const DEFAULT_TABLE_NAME = "mcp_write_receipts";
 export function sqliteSchemaSql(tableName = DEFAULT_TABLE_NAME) {
@@ -127,6 +127,47 @@ export function createSqliteStore(options) {
             const changed = transaction(() => db.prepare(`DELETE FROM ${table} WHERE status = 'succeeded' AND receipt_json IS NOT NULL AND retain_until_ms <= ?`)
                 .run(timestamp(beforeMs, "beforeMs")));
             return Number(changed.changes);
+        },
+        listStuck(options = {}) {
+            const now = timestamp(options.nowMs ?? Date.now());
+            const limit = parseStuckLimit(options.limit);
+            return Promise.resolve().then(() => transaction(() => {
+                const clauses = ["((status = 'in_progress' AND lease_expires_at_ms <= ?) OR (status = 'succeeded' AND receipt_json IS NULL))"];
+                const params = [now];
+                if (options.scope !== undefined) {
+                    clauses.push("scope = ?");
+                    params.push(options.scope);
+                }
+                if (options.operation !== undefined) {
+                    clauses.push("operation = ?");
+                    params.push(options.operation);
+                }
+                params.push(limit);
+                const rows = db.prepare(`SELECT scope, operation, idempotency_key, status, input_hash,
+          created_at_ms, completed_at_ms, lease_expires_at_ms FROM ${table}
+          WHERE ${clauses.join(" AND ")} ORDER BY created_at_ms ASC LIMIT ?`).all(...params);
+                return rows.map((row) => sqlStuckRecord(row));
+            }));
+        },
+        reconcile(input) {
+            const key = keyParams(input);
+            const stuckWhere = `${keyWhere} AND input_hash = ? AND ((status = 'in_progress' AND lease_expires_at_ms <= ?) OR (status = 'succeeded' AND receipt_json IS NULL))`;
+            return Promise.resolve().then(() => transaction(() => {
+                const now = timestamp(input.nowMs ?? Date.now());
+                if (input.action === "release") {
+                    const changed = db.prepare(`DELETE FROM ${table} WHERE ${stuckWhere}`).run(...key, input.inputHash, now);
+                    return { updated: Number(changed.changes) > 0 };
+                }
+                const ttlMs = input.ttlMs ?? DEFAULT_TTL_MS;
+                const retainMs = retention(ttlMs, input.spentKeyRetentionMs ?? DEFAULT_SPENT_KEY_RETENTION_MS);
+                const expires = deadline(now, ttlMs, "ttlMs");
+                const retainUntil = deadline(now, retainMs, "spentKeyRetentionMs");
+                const receipt = serializeReceipt(input.receipt, false);
+                const changed = db.prepare(`UPDATE ${table} SET status = 'succeeded', claim_token = NULL, receipt_json = ?,
+          completed_at_ms = ?, expires_at_ms = ?, retain_until_ms = ?, lease_expires_at_ms = NULL
+          WHERE ${stuckWhere}`).run(receipt, now, expires, retainUntil, ...key, input.inputHash, now);
+                return { updated: Number(changed.changes) > 0 };
+            }));
         },
     };
 }

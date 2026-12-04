@@ -1,4 +1,4 @@
-import type { WriteStore } from "../types.ts";
+import type { ReconcilableWriteStore } from "../types.ts";
 export interface PostgresQueryResult<Row = Record<string, unknown>> {
     rows: Row[];
     rowCount?: number | null;
@@ -6,11 +6,13 @@ export interface PostgresQueryResult<Row = Record<string, unknown>> {
 export interface PostgresQueryClient {
     query(text: string, values?: unknown[]): Promise<PostgresQueryResult>;
 }
+export type PostgresClientResolver = () => PostgresQueryClient | Promise<PostgresQueryClient>;
 export interface PostgresStoreOptions {
-    client: PostgresQueryClient;
+    /** Static pool/client or a per-request resolver (for example, an RLS-scoped connection). */
+    client: PostgresQueryClient | PostgresClientResolver;
     tableName?: string;
 }
-export interface PostgresWriteStore extends WriteStore {
+export interface PostgresWriteStore extends ReconcilableWriteStore {
     init(): Promise<void>;
     readonly schemaSql: string;
     purgeExpired(beforeMs: number): Promise<number>;

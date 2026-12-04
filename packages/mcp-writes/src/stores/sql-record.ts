@@ -1,6 +1,45 @@
 import { snapshotJson } from "../canonical.ts";
 import { WriteSafetyError } from "../errors.ts";
-import type { ClaimResult } from "../types.ts";
+import type { ClaimResult, StuckWriteRecord } from "../types.ts";
+
+const DEFAULT_STUCK_LIMIT = 100;
+const MAX_STUCK_LIMIT = 1_000;
+
+export function parseStuckLimit(limit = DEFAULT_STUCK_LIMIT): number {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_STUCK_LIMIT) {
+    throw new WriteSafetyError("validation", `limit must be an integer between 1 and ${MAX_STUCK_LIMIT}.`, {
+      details: { field: "limit" },
+    });
+  }
+  return limit;
+}
+
+export function sqlStuckRecord(row: Record<string, unknown>): StuckWriteRecord {
+  const scope = row["scope"];
+  const operation = row["operation"];
+  const idempotencyKey = row["idempotency_key"];
+  const inputHash = row["input_hash"];
+  if (typeof scope !== "string" || typeof operation !== "string" ||
+      typeof idempotencyKey !== "string" || typeof inputHash !== "string") {
+    throw new WriteSafetyError("store_error", "SQL store returned an invalid stuck record.");
+  }
+  const createdAtMs = sqlTimestamp(row["created_at_ms"]);
+  if (row["status"] === "succeeded") {
+    return {
+      scope, operation, idempotencyKey, inputHash,
+      status: "succeeded", reason: "replay_unavailable", createdAtMs,
+      completedAtMs: sqlTimestamp(row["completed_at_ms"]),
+    };
+  }
+  if (row["status"] !== "in_progress") {
+    throw new WriteSafetyError("store_error", "SQL store returned an invalid stuck record status.");
+  }
+  return {
+    scope, operation, idempotencyKey, inputHash,
+    status: "in_progress", reason: "lease_expired", createdAtMs,
+    leaseExpiresAtMs: sqlTimestamp(row["lease_expires_at_ms"]),
+  };
+}
 
 export function sqlTimestamp(value: unknown): number {
   const number = typeof value === "bigint" || (typeof value === "string" && /^\d+(?![\s\S])/.test(value))

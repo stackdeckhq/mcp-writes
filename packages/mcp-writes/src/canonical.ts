@@ -108,11 +108,16 @@ export interface CanonicalBindingInput {
   operation: string;
   scope: string;
   input: unknown;
+  bindingContext?: unknown;
 }
 
 /** Canonical JSON envelope bound to an idempotency key (SPEC.md section 3). */
 export function canonicalBindingJson(binding: CanonicalBindingInput): string {
-  return serializeBinding({ ...binding, input: snapshotJson(binding.input) });
+  return serializeBinding({
+    ...binding,
+    input: snapshotJson(binding.input),
+    ...(binding.bindingContext === undefined ? {} : { bindingContext: snapshotJson(binding.bindingContext) }),
+  });
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -138,6 +143,7 @@ function serializeBinding(binding: CanonicalBindingInput): string {
     version: 1,
     operation: copyJson(binding.operation, new Set()),
     scope: copyJson(binding.scope, new Set()),
+    ...(binding.bindingContext === undefined ? {} : { bindingContext: binding.bindingContext as JsonValue }),
     input: binding.input as JsonValue,
   });
 }
