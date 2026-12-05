@@ -27,7 +27,7 @@ An expired lease keeps the key bound. A handler error returns `outcome_unknown` 
 
 When a tool returns private data, project its receipt to a record ID and resolve it under the current caller's authorization. Verify a custom TypeScript store with `verifyWriteSafetyStore`. See the [specification](../SPEC.md) for language support and store behavior.
 
-## Unreleased v0.2.0
+## Added in v0.2.0
 
 An unchanged request can conflict if the server's binding context changes. Keep the original key and check the existing write with the server's operator. Binding context comes from the server and is part of the hash.
 

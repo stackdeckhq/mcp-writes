@@ -215,7 +215,7 @@ Return plain JSON values from handlers (no raw SDK objects with non-enumerable p
 
 See the [specification](SPEC.md), [agent retry rules](docs/agents.md), [llms.txt](docs/llms.txt), and [SKILL.md](docs/SKILL.md).
 
-## Unreleased v0.2.0
+## Added in v0.2.0
 
 Direct guards can bind extra server-controlled JSON context to the input hash in TypeScript, Python, and Rust. Omit the context to keep the original hash. Explicit JSON `null` is a binding value. Changing context on a spent key returns `conflict`.
 

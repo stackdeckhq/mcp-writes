@@ -50,7 +50,7 @@ fn main() -> Result<(), WriteSafetyError> {
 
 See the [language support matrix](https://github.com/stackdeckhq/mcp-writes/blob/main/SPEC.md#1-language-support) and [agent retry rules](https://github.com/stackdeckhq/mcp-writes/blob/main/docs/agents.md).
 
-## Unreleased v0.2.0
+## Added in v0.2.0
 
 Set `ExecuteRequest::binding_context` to `Some(JsonValue)` to bind trusted server context to the input hash. `None` keeps the existing hash. `Some(JsonValue::Null)` hashes explicit JSON null. The same bound key with changed context returns `conflict`.
 

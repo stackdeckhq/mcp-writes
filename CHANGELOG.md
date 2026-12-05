@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (v0.2.0)
+## 0.2.0 (2026-12-05)
 
 - Bind server-controlled JSON context to the canonical input hash in TypeScript, Python, and Rust. Omitted context keeps the original hash. Explicit JSON null is included, and changed context conflicts on a bound key.
 - Add `onReplay` and `on_replay` on direct guards. These hooks can reject a resolved replay while preserving the stored receipt. TypeScript captures the callback when `execute` starts.

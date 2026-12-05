@@ -73,7 +73,7 @@ async def refund_payment(payment_intent_id: str, amount_cents: int, ctx: Context
 
 See the [Python refund example](https://github.com/stackdeckhq/mcp-writes/blob/main/examples/refund-tool-py/demo.py), [SPEC.md](https://github.com/stackdeckhq/mcp-writes/blob/main/SPEC.md), and [agent retry rules](https://github.com/stackdeckhq/mcp-writes/blob/main/docs/agents.md).
 
-## Unreleased v0.2.0
+## Added in v0.2.0
 
 Pass `binding_context=` to `guard.execute`, `guard.execute_async`, `canonical_binding_json`, or `canonical_hash` to include trusted JSON context in the input hash. Omit it to keep the original hash. Python `None` binds JSON `null`. Changing the context for the same bound key returns `conflict`.
 

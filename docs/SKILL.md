@@ -35,7 +35,7 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 6. Pass `ctx.providerKey` (TypeScript) or `write.provider_key` (Python/Rust) to the downstream provider, or commit the business write and receipt in one database transaction. Extend the lease during long writes.
 7. Run [conformance tests](../conformance). Use `verifyWriteSafetyStore` to check a custom TypeScript store. See the [agent rules](agents.md) for the retry and reconciliation behavior.
 
-## Unreleased v0.2.0
+## Added in v0.2.0
 
 - When a retry must match server-controlled context, use `bindingContext` (TypeScript) or `binding_context` (Python and Rust) on the direct guard. The context changes the hash. Omission keeps the original hash, and explicit null is included. A mismatch returns `conflict`.
 - For access checks that require the resolved replay result, use `onReplay` or `on_replay` on the TypeScript or Python direct guard. TypeScript captures the callback when `execute` starts. Keep the pre-replay `authorize` check.

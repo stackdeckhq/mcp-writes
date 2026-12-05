@@ -98,7 +98,7 @@ registerSafeWriteTool(server, guard, {
 
 See the [refund example](https://github.com/stackdeckhq/mcp-writes/blob/main/examples/refund-tool/demo.ts), the [database example](https://github.com/stackdeckhq/mcp-writes/blob/main/examples/db-write-tool/demo.ts), [SPEC.md](https://github.com/stackdeckhq/mcp-writes/blob/main/SPEC.md), and [agent retry rules](https://github.com/stackdeckhq/mcp-writes/blob/main/docs/agents.md).
 
-## Unreleased v0.2.0
+## Added in v0.2.0
 
 Pass `bindingContext` to `guard.execute` or `canonicalHash` to include trusted JSON context in the input hash. Omitted context and `undefined` keep the original hash. JSON `null` binds a distinct value. The same key and input with changed context returns `conflict`.
 

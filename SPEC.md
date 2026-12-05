@@ -1,7 +1,7 @@
 # StackDeck MCP Writes specification
 
 Version 1 defines how a tool binds a write to an idempotency key and replays the receipt.
-The optional binding context, replay hook, request-scoped PostgreSQL client, and operator APIs are planned for v0.2.0.
+The optional binding context, replay hook, request-scoped PostgreSQL client, and operator APIs shipped in v0.2.0.
 
 ## 1. Language support
 
