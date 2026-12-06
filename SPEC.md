@@ -106,7 +106,7 @@ MCP adapters signal write errors with the protocol's tool error flag. The error 
 | `forbidden` | 403 | false | The caller lacks access or a human declined the write. |
 | `conflict` | 409 | false | The tuple is bound to different input. |
 | `in_progress` | 409 | true | Wait and retry with the same key and input. |
-| `expired` | 409 | false | The receipt expired. Read current state before starting another write. |
+| `expired` | 409 | false | The write already completed and its replay receipt expired. Check current state. Do not resend the write, even with a new idempotency key. |
 | `replay_unavailable` | 409 | false | The write ran or may have run and its receipt cannot be replayed. Reconcile through a read. |
 | `approval_required` | 428 | false | Wait for approval and then retry with the same key and input. |
 | `store_error` | 503 | true | A store or approval coordination step failed before the handler ran. Retry with the same key and input after recovery. |

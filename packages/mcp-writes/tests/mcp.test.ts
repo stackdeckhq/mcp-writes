@@ -79,6 +79,33 @@ test.each([null, undefined, "", "  "])("a configured scope resolver refuses %j b
   assert.equal(memory.size(), 1);
 });
 
+test("MCP tells callers a write already completed when its replay receipt expires", async () => {
+  let now = 1_000;
+  let writes = 0;
+  const guard = createWriteGuard({ store: createMemoryStore(), clock: () => now });
+  const call = wrapMcpWriteTool(guard, {
+    name: "refund",
+    parseInput: undefined,
+    ttlMs: 5,
+    handler: () => ++writes,
+  });
+  const args = { cents: 50, idempotency_key: "same-key" };
+  assert.equal((await call(args, {})).structuredContent?.["result"], 1);
+
+  now += 5;
+  const result = await call(args, {});
+  assert.equal(result.isError, true);
+  const error = result.structuredContent?.["error"];
+  assert.ok(error && typeof error === "object");
+  assert.partialDeepStrictEqual(error, {
+    code: "expired",
+    status: 409,
+    retryable: false,
+    message: "The write already completed and its replay receipt expired. Check current state. Do not resend the write, even with a new idempotency key.",
+  });
+  assert.equal(writes, 1);
+});
+
 test("registration rejects missing or incomplete envelope schemas before serving", () => {
   const server = new McpServer({ name: "test", version: "1.0.0" });
   const guard = createWriteGuard({ store: createMemoryStore() });

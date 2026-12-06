@@ -42,7 +42,9 @@ interface ScenarioStepExpect {
   result?: unknown;
   preview?: unknown;
   errorCode?: string;
+  status?: number;
   retryable?: boolean;
+  errorMessage?: string;
   rawErrorMessage?: string;
 }
 
@@ -309,8 +311,14 @@ describe("conformance: write-guard.json", () => {
             assert.equal(isWriteSafetyError(caught), true);
             if (isWriteSafetyError(caught)) {
               assert.equal(caught.code, step.expect.errorCode);
+              if (step.expect.status !== undefined) {
+                assert.equal(caught.status, step.expect.status);
+              }
               if (step.expect.retryable !== undefined) {
                 assert.equal(caught.retryable, step.expect.retryable);
+              }
+              if (step.expect.errorMessage !== undefined) {
+                assert.equal(caught.message, step.expect.errorMessage);
               }
             }
           }

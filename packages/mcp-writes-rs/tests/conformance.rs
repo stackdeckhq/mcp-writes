@@ -166,8 +166,14 @@ fn write_guard_conformance() {
                     match &err {
                         TestErr::Safety(se) => {
                             assert_eq!(se.code.as_str(), exp_code, "scenario {name} error code mismatch");
+                            if let Some(exp_status) = expect.get("status").and_then(JsonValue::as_i64) {
+                                assert_eq!(i64::from(se.status), exp_status, "scenario {name} status mismatch");
+                            }
                             if let Some(exp_retry) = expect.get("retryable").and_then(JsonValue::as_bool) {
                                 assert_eq!(se.retryable, exp_retry, "scenario {name} retryable mismatch");
+                            }
+                            if let Some(exp_msg) = expect.get("errorMessage").and_then(JsonValue::as_str) {
+                                assert_eq!(se.message, exp_msg, "scenario {name} error message mismatch");
                             }
                         }
                         TestErr::Raw(m) => panic!("scenario {name} expected safety error {exp_code}, got raw {m}"),

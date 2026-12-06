@@ -401,7 +401,7 @@ class WriteGuard:
             if record.get("replayUnavailable"):
                 raise _replay_unavailable()
             if observed >= record["expiresAtMs"]:
-                raise WriteSafetyError("expired", "This write receipt expired. Verify current state before using a new idempotency_key.")
+                raise WriteSafetyError("expired", _PUBLIC_MESSAGES["expired"])
             receipt = record["receipt"]
             if resolve_receipt is not None:
                 try:
@@ -538,7 +538,10 @@ _PUBLIC_MESSAGES = {
     "forbidden": "This caller is not authorized to perform the write.",
     "conflict": "This idempotency_key was already used with different input.",
     "in_progress": "A write with this idempotency_key is in progress.",
-    "expired": "The receipt expired. Verify current state before using a new key.",
+    "expired": (
+        "The write already completed and its replay receipt expired. "
+        "Check current state. Do not resend the write, even with a new idempotency key."
+    ),
     "replay_unavailable": "The write may have run and its receipt is unavailable. Reconcile without writing again.",
     "outcome_unknown": "The write may have executed. Reconcile its outcome before retrying.",
     "approval_required": "This write requires human approval before execution.",

@@ -226,7 +226,13 @@
           "idempotencyKey": "exp-001",
           "input": { "cents": 100 },
           "handlerResult": { "id": "re_never" },
-          "expect": { "ok": false, "errorCode": "expired", "retryable": false }
+          "expect": {
+            "ok": false,
+            "errorCode": "expired",
+            "status": 409,
+            "retryable": false,
+            "errorMessage": "The write already completed and its replay receipt expired. Check current state. Do not resend the write, even with a new idempotency key."
+          }
         }
       ],
       "expectHandlerCalls": 1

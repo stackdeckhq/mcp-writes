@@ -322,8 +322,12 @@ class ConformanceTests(unittest.TestCase):
                             self.assertIsInstance(err, WriteSafetyError)
                             assert isinstance(err, WriteSafetyError)
                             self.assertEqual(err.code, expect["errorCode"])
+                            if "status" in expect:
+                                self.assertEqual(err.status, expect["status"])
                             if "retryable" in expect:
                                 self.assertEqual(err.retryable, expect["retryable"])
+                            if "errorMessage" in expect:
+                                self.assertEqual(err.message, expect["errorMessage"])
                         if "rawErrorMessage" in expect:
                             self.assertEqual(str(err), expect["rawErrorMessage"])
 
@@ -343,7 +347,8 @@ class ConformanceTests(unittest.TestCase):
         self._run_scenarios_against(make_sqlite)
 
     def test_safe_write_tool_decorator(self) -> None:
-        guard = WriteGuard(store=MemoryStore(), clock=lambda: 1_000)
+        now_ms = 1_000
+        guard = WriteGuard(store=MemoryStore(), clock=lambda: now_ms, default_ttl_ms=5)
         calls = 0
 
         @safe_write_tool(
@@ -372,6 +377,19 @@ class ConformanceTests(unittest.TestCase):
 
         with self.assertRaisesRegex(Exception, '"code": "conflict"'):
             refund(idempotency_key="py-k-1", invoice_id="inv_1", amount_cents=999)
+
+        now_ms += 5
+        with self.assertRaisesRegex(Exception, '"code": "expired"') as raised:
+            refund(idempotency_key="py-k-1", invoice_id="inv_1", amount_cents=500)
+        error = json.loads(str(raised.exception))["error"]
+        self.assertEqual(error["status"], 409)
+        self.assertIs(error["retryable"], False)
+        self.assertEqual(
+            error["message"],
+            "The write already completed and its replay receipt expired. "
+            "Check current state. Do not resend the write, even with a new idempotency key.",
+        )
+        self.assertEqual(calls, 1)
 
     def test_scope_resolver_requires_a_scope_and_injects_both_context_types(self):
         store = MemoryStore()

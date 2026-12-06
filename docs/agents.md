@@ -11,7 +11,7 @@
 | `validation` | Fix the invalid arguments or envelope fields. No key was bound. |
 | `in_progress` | Wait for the suggested delay. Retry with the same key and input. |
 | `conflict` | Keep the existing key tied to the original input. Verify any changed write with the user before creating a new key. |
-| `expired` | Read current state or check the external provider. Start a new write only after confirming the original outcome. |
+| `expired` | The write already completed and its replay receipt expired. Check current state. Do not resend the write, even with a new idempotency key. |
 | `replay_unavailable` | The write may have run. Retrieve its result through a read or ask for reconciliation. |
 | `outcome_unknown` | Stop automated writes for this operation. Check with the provider or database using the original key and share the correlation ID if reconciliation needs help. |
 | `approval_required` | Wait for the indicated approval. After approval, retry with the original key and input. |

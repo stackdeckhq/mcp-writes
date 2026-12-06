@@ -18,6 +18,10 @@ import type {
 const DEFAULT_LEASE_MS = 30_000;
 const DEFAULT_SCOPE = "default";
 
+export const EXPIRED_RECEIPT_MESSAGE =
+  "The write already completed and its replay receipt expired. " +
+  "Check current state. Do not resend the write, even with a new idempotency key.";
+
 function defaultGenerateId(prefix: string): string {
   return `${prefix}_${globalThis.crypto.randomUUID().replaceAll("-", "")}`;
 }
@@ -201,7 +205,7 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
         }
         if (claim.record.replayUnavailable) throw replayUnavailable();
         if (observedNow >= claim.record.expiresAtMs) {
-          throw new WriteSafetyError("expired", "This write receipt expired. Verify current state before using a new idempotency_key.");
+          throw new WriteSafetyError("expired", EXPIRED_RECEIPT_MESSAGE);
         }
         const receipt = claim.record.receipt as Receipt;
         let result: R;

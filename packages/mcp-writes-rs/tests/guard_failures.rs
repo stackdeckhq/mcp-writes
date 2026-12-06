@@ -217,7 +217,13 @@ fn checked_time_and_retention_boundary() {
     }
     let at = |when| ExecuteRequest { now_ms: Some(when), ttl_ms: Some(2), spent_key_retention_ms: Some(6), ..request() };
     guard.execute(at(10), |_, _| Ok::<_, WriteSafetyError>(JsonValue::Null)).unwrap();
-    assert_eq!(guard.execute(at(12), unexpected).unwrap_err().code, ErrorCode::Expired);
+    let err = guard.execute(at(12), unexpected).unwrap_err();
+    assert_eq!((err.code, err.status, err.retryable), (ErrorCode::Expired, 409, false));
+    assert_eq!(
+        err.message,
+        "The write already completed and its replay receipt expired. \
+         Check current state. Do not resend the write, even with a new idempotency key."
+    );
     let again = guard.execute(at(16), |_, _| Ok::<_, WriteSafetyError>(JsonValue::Null)).unwrap();
     assert!(matches!(again, WriteOutcome::Committed { replay: false, .. }));
 }

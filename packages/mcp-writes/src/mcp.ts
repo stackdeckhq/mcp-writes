@@ -5,7 +5,7 @@ import type * as Zod4 from "zod/v4";
 import { snapshotJson } from "./canonical.ts";
 import { WriteSafetyError, isWriteSafetyError } from "./errors.ts";
 import type { WriteSafetyErrorCode } from "./errors.ts";
-import { assertReceiptHooks } from "./guard.ts";
+import { EXPIRED_RECEIPT_MESSAGE, assertReceiptHooks } from "./guard.ts";
 import type {
   ApprovalHook, DefaultWriteReceipt, HandlerWriteContext, ReceiptHooks, WriteContext, WriteGuard, WriteOutcome,
 } from "./types.ts";
@@ -112,7 +112,7 @@ const PUBLIC_MESSAGES: Record<WriteSafetyErrorCode, string> = {
   forbidden: "This caller is not authorized to perform the write.",
   conflict: "This idempotency_key was already used with different input.",
   in_progress: "A write with this idempotency_key is in progress.",
-  expired: "The receipt expired. Verify current state before using a new key.",
+  expired: EXPIRED_RECEIPT_MESSAGE,
   replay_unavailable: "The write may have run and its receipt is unavailable. Reconcile without writing again.",
   outcome_unknown: "The write may have executed. Reconcile its outcome before retrying.",
   approval_required: "This write requires human approval before execution.",

@@ -269,7 +269,11 @@ impl<S: WriteStore> WriteGuard<S> {
                     return Err(replay_unavailable().into());
                 }
                 if store_now_ms >= record.expires_at_ms {
-                    return Err(WriteSafetyError::new(ErrorCode::Expired, "This write receipt expired. Do not reuse its key.").into());
+                    return Err(WriteSafetyError::new(
+                        ErrorCode::Expired,
+                        "The write already completed and its replay receipt expired. \
+                         Check current state. Do not resend the write, even with a new idempotency key.",
+                    ).into());
                 }
                 let result = replay_result(&record.receipt).ok_or_else(replay_unavailable)?;
                 return Ok(WriteOutcome::Committed { replay: true, result, receipt: record.receipt, correlation_id, input_hash });
