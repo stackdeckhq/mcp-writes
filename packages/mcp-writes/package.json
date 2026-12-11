@@ -92,7 +92,7 @@
     }
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "1.32.1",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@types/pg": "8.23.1",
     "pg": "8.23.1",
     "redis": "6.4.0",
