@@ -194,9 +194,20 @@ import { createWriteGuard, isWriteSafetyError } from "@stackdeck/mcp-writes";
 
 const guard = createWriteGuard({ store });
 
+type RefundBody = { invoiceId: string; amountCents: number };
+
+function parseRefund(value: unknown): RefundBody | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { invoiceId, amountCents } = value as Record<string, unknown>;
+  if (typeof invoiceId !== "string" || invoiceId === "") return undefined;
+  if (typeof amountCents !== "number" || !Number.isSafeInteger(amountCents) || amountCents <= 0) return undefined;
+  return { invoiceId, amountCents };
+}
+
 export async function POST(request: Request): Promise<Response> {
   const actor = await verifiedActor(request);
-  const body = await request.json() as { invoiceId: string; amountCents: number };
+  const body = parseRefund(await request.json().catch(() => undefined));
+  if (!body) return Response.json({ error: "invalid_body" }, { status: 400 });
   try {
     const outcome = await guard.execute({
       operation: "invoices.refund",
@@ -222,24 +233,46 @@ from http.server import BaseHTTPRequestHandler
 from stackdeck_mcp_writes import WriteGuard, WriteSafetyError
 
 guard = WriteGuard(store=store)
+MAX_BODY_BYTES = 16_384
+
+
+def parse_refund(raw: bytes) -> dict | None:
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    invoice_id, amount = body.get("invoice_id"), body.get("amount_cents")
+    if not isinstance(invoice_id, str) or not invoice_id:
+        return None
+    if type(amount) is not int or not 0 < amount <= 2**53 - 1:
+        return None
+    return {"invoice_id": invoice_id, "amount_cents": amount}
 
 
 class RefundRoute(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         actor = verified_actor(self.headers)
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        try:
-            outcome = guard.execute(
-                operation="invoices.refund",
-                scope=actor.workspace_id,
-                authorize=lambda _data, _ctx: actor.can_refund,
-                idempotency_key=self.headers.get("Idempotency-Key"),
-                input_value={"invoice_id": body["invoice_id"], "amount_cents": body["amount_cents"]},
-                handler=lambda data, ctx: refund_invoice(data, idempotency_key=ctx.provider_key),
-            )
-            status, payload = (200 if outcome.replay else 201), {"replay": outcome.replay, "result": outcome.result}
-        except WriteSafetyError as error:
-            status, payload = error.status, error.to_payload()
+        length = self.headers.get("Content-Length", "")
+        size = int(length) if length.isdigit() else -1
+        body = parse_refund(self.rfile.read(size)) if 0 < size <= MAX_BODY_BYTES else None
+        if body is None:
+            status, payload = 400, {"error": "invalid_body"}
+        else:
+            try:
+                outcome = guard.execute(
+                    operation="invoices.refund",
+                    scope=actor.workspace_id,
+                    authorize=lambda _data, _ctx: actor.can_refund,
+                    idempotency_key=self.headers.get("Idempotency-Key"),
+                    input_value=body,
+                    handler=lambda data, ctx: refund_invoice(data, idempotency_key=ctx.provider_key),
+                )
+                status = 200 if outcome.replay else 201
+                payload = {"replay": outcome.replay, "result": outcome.result}
+            except WriteSafetyError as error:
+                status, payload = error.status, error.to_payload()
         response = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -248,7 +281,9 @@ class RefundRoute(BaseHTTPRequestHandler):
         self.wfile.write(response)
 ```
 
-A retry with the same key and body returns the saved result with `200`. The same key with a changed body returns `409`, and a missing key returns `400`.
+Validate the body before the guard sees it. The guard hashes the input as JSON but does not check its fields.
+
+While the receipt is available, a retry with the same key and the same guarded input returns the saved result with `200`. The guard compares only the input you pass it, so put every field that changes the write into it. The same key with a changed input returns `409`, and a missing key returns `400`. After the receipt expires, a retry returns `409` with `expired` until the spent-key deadline. After that deadline, the store may treat the same request as a new write.
 
 ## Language support
 
@@ -289,16 +324,16 @@ See the [specification](SPEC.md), [agent retry rules](docs/agents.md), [llms.txt
 Already have a database the built-in stores don't cover? Implement `WriteStore` against it. A store has four methods:
 
 - `claim` reserves a key for one attempt. It must be atomic: two callers with the same scope, operation and key can never both get `claimed`. While an attempt holds the key, it returns `in_progress` with the pending record, even after the lease expires. Never hand an expired claim to a new caller. The guard turns it into `outcome_unknown`, because the first attempt may already have written.
-- Once the write completes, `claim` also returns `existing` with the saved record. Keep returning it after the receipt expires, until the spent-key retention deadline passes. A receipt saved as unavailable keeps its key spent for good.
+- Once the write completes, `claim` also returns `existing` with the saved record. Keep returning it after the receipt expires, until the spent-key retention deadline passes. A receipt saved as unavailable never expires on its own. It keeps its binding until an operator verifies the outcome and reconciles it.
 - `complete` saves the receipt, but only for the claim token that holds the key. The original owner can still complete after its lease expires. A repeat completion with the token that already completed acknowledges it.
 - `release` frees the key after a failure that happened before any side effect, again only for its own claim token.
-- `extendLease` (`extend_lease` in Python) keeps a long write's lease alive.
+- `extendLease` (`extend_lease` in Python) keeps a long write's lease alive. In one atomic step, check that the key is still pending, the claim token matches, and the lease has not expired. Then set the deadline to the later of the current deadline and the store's time plus the requested lease. Never revive an expired lease or shorten a live one.
 
 The SQLite, PostgreSQL and Redis stores are working references. Start from their schema and claim logic (`SQLITE_SCHEMA_SQL`, `POSTGRES_SCHEMA_SQL`, `REDIS_CLAIM_LUA`).
 
-### TypeScript: run the conformance checks
+### TypeScript: run the baseline checks
 
-`verifyWriteSafetyStore` runs the full store checks: exact replay, changed-input conflict, scope isolation, concurrent in-flight calls, an expired lease that keeps its owner, release before a side effect, and expired receipts. Give it a factory that returns a clean store for each check.
+`verifyWriteSafetyStore` runs seven baseline checks: exact replay, changed-input conflict, scope isolation, concurrent in-flight calls, an expired lease that keeps its owner, release before a side effect, and expired receipts. Give it a factory that returns a clean store for each check. Passing them does not cover every rule above. Also test lease extension, stale-token rejection, repeat completion, and the receipt and spent-key deadlines yourself.
 
 ```ts
 import type { WriteStore } from "@stackdeck/mcp-writes";
@@ -315,7 +350,7 @@ if (!report.passed) {
 
 ### Python: check replay and conflicts through the guard
 
-Python stores implement the `WriteStore` protocol (or `AsyncWriteStore`). The full conformance checker is TypeScript-only for now. Until it ships for Python, run the guard against a fresh copy of your store and check the two behaviors that matter most. Each run uses a new key, so a store that keeps its data still passes on the next run.
+Python stores implement the `WriteStore` protocol (or `AsyncWriteStore`). The baseline checker is TypeScript-only for now. Until it ships for Python, run the guard against a fresh copy of your store and check the two behaviors that matter most. Each run uses a new key, so a store that keeps its data still passes on the next run.
 
 ```python
 import uuid
