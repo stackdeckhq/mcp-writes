@@ -183,6 +183,73 @@ async def refund_payment(payment_intent_id: str, amount_cents: int, ctx: Context
     return {"refund_id": refund["id"], "amount_cents": refund["amount"], "status": refund["status"]}
 ```
 
+## Guard any write route
+
+The guard is protocol-free. Only the MCP adapters (`@stackdeck/mcp-writes/mcp` and Python's `safe_write_tool`) are MCP-specific, so the same guard protects a plain HTTP route, a queue consumer, or a webhook. Read the key from an `Idempotency-Key` header, derive `scope` from the verified caller, and map `WriteSafetyError` to its HTTP status.
+
+### TypeScript (Fetch API handler)
+
+```ts
+import { createWriteGuard, isWriteSafetyError } from "@stackdeck/mcp-writes";
+
+const guard = createWriteGuard({ store });
+
+export async function POST(request: Request): Promise<Response> {
+  const actor = await verifiedActor(request);
+  const body = await request.json() as { invoiceId: string; amountCents: number };
+  try {
+    const outcome = await guard.execute({
+      operation: "invoices.refund",
+      scope: actor.workspaceId,
+      authorize: () => actor.canRefund,
+      idempotencyKey: request.headers.get("Idempotency-Key") ?? undefined,
+      input: { invoiceId: body.invoiceId, amountCents: body.amountCents },
+      handler: (input, ctx) => refundInvoice(input, { idempotencyKey: ctx.providerKey }),
+    });
+    return Response.json(outcome, { status: outcome.replay ? 200 : 201 });
+  } catch (error) {
+    if (isWriteSafetyError(error)) return Response.json(error.toPayload(), { status: error.status });
+    throw error;
+  }
+}
+```
+
+### Python (standard library `http.server`)
+
+```python
+import json
+from http.server import BaseHTTPRequestHandler
+from stackdeck_mcp_writes import WriteGuard, WriteSafetyError
+
+guard = WriteGuard(store=store)
+
+
+class RefundRoute(BaseHTTPRequestHandler):
+    def do_POST(self) -> None:
+        actor = verified_actor(self.headers)
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        try:
+            outcome = guard.execute(
+                operation="invoices.refund",
+                scope=actor.workspace_id,
+                authorize=lambda _data, _ctx: actor.can_refund,
+                idempotency_key=self.headers.get("Idempotency-Key"),
+                input_value={"invoice_id": body["invoice_id"], "amount_cents": body["amount_cents"]},
+                handler=lambda data, ctx: refund_invoice(data, idempotency_key=ctx.provider_key),
+            )
+            status, payload = (200 if outcome.replay else 201), {"replay": outcome.replay, "result": outcome.result}
+        except WriteSafetyError as error:
+            status, payload = error.status, error.to_payload()
+        response = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+```
+
+A retry with the same key and body returns the saved result with `200`. The same key with a changed body returns `409`, and a missing key returns `400`.
+
 ## Language support
 
 | Capability | TypeScript | Python | Rust |
@@ -207,7 +274,7 @@ async def refund_payment(payment_intent_id: str, amount_cents: int, ctx: Context
 
 ## Store adapters
 
-Initialize SQLite and PostgreSQL stores with `init()`. Memory and Redis stores are ready on construction. Call `verifyWriteSafetyStore` from `@stackdeck/mcp-writes/testing` to test a custom TypeScript store.
+Initialize SQLite and PostgreSQL stores with `init()`. Memory and Redis stores are ready on construction. To use another database, see [Bring your own database](#bring-your-own-database).
 
 The TypeScript Redis store accepts a `RedisEvalClient` with `eval(script, keys, args)`, plus built-in `nodeRedisClient(redis)` and `ioRedisClient(redis)` helpers from `@stackdeck/mcp-writes/stores/redis`. Python `PostgresStore` accepts an autocommit psycopg/DB-API connection or a `query_fn` callable, and `RedisStore(client, key_prefix=...)` accepts a redis-py client.
 
@@ -216,6 +283,68 @@ Return plain JSON values from handlers (no raw SDK objects with non-enumerable p
 An uncertain write returns `outcome_unknown` and keeps its binding even after the lease expires. When the store saves a terminal marker, later calls return `replay_unavailable`. If a handler fails before attempting any side effect, signal it with `PreEffectError` in TypeScript or Python. In Rust, use `execute_with_pre_effect` and return `HandlerError::BeforeEffect(error)`.
 
 See the [specification](SPEC.md), [agent retry rules](docs/agents.md), [llms.txt](docs/llms.txt), and [SKILL.md](docs/SKILL.md).
+
+## Bring your own database
+
+Already have a database the built-in stores don't cover? Implement `WriteStore` against it. A store has four methods:
+
+- `claim` reserves a key for one attempt. It must be atomic: two callers with the same scope, operation and key can never both get `claimed`. While an attempt holds the key, it returns `in_progress` with the pending record, even after the lease expires. Never hand an expired claim to a new caller. The guard turns it into `outcome_unknown`, because the first attempt may already have written.
+- Once the write completes, `claim` also returns `existing` with the saved record. Keep returning it after the receipt expires, until the spent-key retention deadline passes. A receipt saved as unavailable keeps its key spent for good.
+- `complete` saves the receipt, but only for the claim token that holds the key. The original owner can still complete after its lease expires. A repeat completion with the token that already completed acknowledges it.
+- `release` frees the key after a failure that happened before any side effect, again only for its own claim token.
+- `extendLease` (`extend_lease` in Python) keeps a long write's lease alive.
+
+The SQLite, PostgreSQL and Redis stores are working references. Start from their schema and claim logic (`SQLITE_SCHEMA_SQL`, `POSTGRES_SCHEMA_SQL`, `REDIS_CLAIM_LUA`).
+
+### TypeScript: run the conformance checks
+
+`verifyWriteSafetyStore` runs the full store checks: exact replay, changed-input conflict, scope isolation, concurrent in-flight calls, an expired lease that keeps its owner, release before a side effect, and expired receipts. Give it a factory that returns a clean store for each check.
+
+```ts
+import type { WriteStore } from "@stackdeck/mcp-writes";
+import { verifyWriteSafetyStore } from "@stackdeck/mcp-writes/testing";
+
+const report = await verifyWriteSafetyStore({
+  createStore: (): WriteStore => new TableStore(freshTestTable()),
+});
+if (!report.passed) {
+  console.table(report.checks.filter((check) => !check.passed));
+  process.exitCode = 1;
+}
+```
+
+### Python: check replay and conflicts through the guard
+
+Python stores implement the `WriteStore` protocol (or `AsyncWriteStore`). The full conformance checker is TypeScript-only for now. Until it ships for Python, run the guard against a fresh copy of your store and check the two behaviors that matter most. Each run uses a new key, so a store that keeps its data still passes on the next run.
+
+```python
+import uuid
+
+from stackdeck_mcp_writes import WriteGuard, WriteSafetyError, WriteStore
+
+
+def check_store(store: WriteStore) -> None:
+    guard = WriteGuard(store=store)
+    key = f"check-{uuid.uuid4()}"
+
+    def save(text: str):
+        return guard.execute(
+            operation="notes.create",
+            scope="workspace_1",
+            authorize=lambda _data, _ctx: True,
+            idempotency_key=key,
+            input_value={"text": text},
+            handler=lambda data, _ctx: {"saved": data["text"]},
+        )
+
+    first, again = save("hello"), save("hello")
+    assert not first.replay and again.replay and again.result == first.result
+    try:
+        save("changed")
+        raise AssertionError("a changed body must not reuse the key")
+    except WriteSafetyError as error:
+        assert error.code == "conflict"
+```
 
 ## Added in v0.2.0
 
