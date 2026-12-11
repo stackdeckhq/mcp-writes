@@ -283,7 +283,9 @@ class RefundRoute(BaseHTTPRequestHandler):
 
 Validate the body before the guard sees it. The guard hashes the input as JSON but does not check its fields.
 
-While the receipt is available, a retry with the same key and the same guarded input returns the saved result with `200`. The guard compares only the input you pass it, so put every field that changes the write into it. The same key with a changed input returns `409`, and a missing key returns `400`. After the receipt expires, a retry returns `409` with `expired` until the spent-key deadline. After that deadline, the store may treat the same request as a new write.
+The guard tracks each key per scope and operation, so the same key under another scope or operation is a separate write. It runs `authorize` before it returns a saved result, so a caller who has lost access is refused on retry too. It compares only what you pass it, so put every field that changes the write into the input or the binding context.
+
+Retry with the same key and input when the error is retryable (`in_progress`, `store_error`), or after a human approves an `approval_required` write. For any other error, check current state before you write again, because sending the write with a new key could run it twice. See the [error codes](SPEC.md#6-error-behavior) for every status and what to do, and [operator reconciliation](SPEC.md#7-operator-reconciliation) for stuck writes.
 
 ## Language support
 
@@ -291,9 +293,9 @@ While the receipt is available, a retry with the same key and the same guarded i
 | --- | --- | --- | --- |
 | Minimum runtime | Node 22 | Python 3.10 | Rust 1.80 on Unix or Windows |
 | Guard, canonical SHA-256, dry-run, and default JSON receipts | Yes | Yes | Yes |
-| Optional binding context | Yes | Yes | Yes |
+| Optional binding context (direct guards) | Yes | Yes | Yes |
 | Authorization, provider idempotency key, and lease extension | Yes | Yes | Yes |
-| Post-resolution replay hook | Yes | Yes | Application-managed |
+| Post-resolution replay hook (direct guards) | Yes | Yes | Application-managed |
 | Project and resolve compact receipts | Yes | Yes | Default receipts only |
 | Human approval hooks | Yes | Yes | Application-managed |
 | MCP adapter | MCP SDK with Zod | FastMCP, sync and async tools | Application-managed |
@@ -385,9 +387,9 @@ def check_store(store: WriteStore) -> None:
 
 Direct guards can bind extra server-controlled JSON context to the input hash in TypeScript, Python, and Rust. Omit the context to keep the original hash. Explicit JSON `null` is a binding value. Changing context on a spent key returns `conflict`.
 
-TypeScript and Python add a replay hook for access checks that need the resolved result. TypeScript captures the hook when `execute` starts. PostgreSQL stores can resolve a tenant-scoped request connection at call time. Python request connections can run concurrently. Set `schemaName` in TypeScript or `schema_name` in Python to select a PostgreSQL schema explicitly.
+Direct TypeScript and Python guards add a replay hook for access checks that need the resolved result. The MCP adapters do not pass binding context or the replay hook. TypeScript captures the hook when `execute` starts. PostgreSQL stores can resolve a tenant-scoped request connection at call time. Python request connections can run concurrently. Set `schemaName` in TypeScript or `schema_name` in Python to select a PostgreSQL schema explicitly.
 
-Memory, SQLite, and PostgreSQL stores can list and reconcile stuck writes. Use the last record's `cursor` to fetch the next page. Pass the record's `revision` along with its key and input hash so an older operator decision cannot change a later attempt. See the [TypeScript guide](packages/mcp-writes/README.md), [Python guide](packages/mcp-writes-py/README.md), [Rust guide](packages/mcp-writes-rs/README.md), and [upgrade notes](CHANGELOG.md#upgrading-from-010).
+In TypeScript and Python, Memory, SQLite, and PostgreSQL stores can list and reconcile stuck writes. Use the last record's `cursor` to fetch the next page. Pass the record's `revision` along with its key and input hash so an older operator decision cannot change a later attempt. See the [TypeScript guide](packages/mcp-writes/README.md), [Python guide](packages/mcp-writes-py/README.md), [Rust guide](packages/mcp-writes-rs/README.md), and [upgrade notes](CHANGELOG.md#upgrading-from-010).
 
 ## Concurrency stress and overhead
 
