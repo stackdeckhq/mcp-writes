@@ -313,7 +313,7 @@ Retry with the same key and input when the error is retryable (`in_progress`, `s
 
 Initialize SQLite and PostgreSQL stores with `init()`. Memory and Redis stores are ready on construction. To use another database, see [Bring your own database](#bring-your-own-database).
 
-Redis deployments need [persistence and a no-eviction policy](SPEC.md#4-claim-ownership-and-retention).
+Redis deployments need [persistence and a policy that prevents early key eviction](SPEC.md#4-claim-ownership-and-retention).
 
 The TypeScript Redis store accepts a `RedisEvalClient` with `eval(script, keys, args)`, plus built-in `nodeRedisClient(redis)` and `ioRedisClient(redis)` helpers from `@stackdeck/mcp-writes/stores/redis`. Python `PostgresStore` accepts an autocommit psycopg/DB-API connection or a `query_fn` callable, and `RedisStore(client, key_prefix=...)` accepts a redis-py client.
 

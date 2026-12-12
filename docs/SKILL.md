@@ -32,7 +32,7 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 3. Derive scope from a verified tenant, workspace, or account identity (never from unverified request metadata such as FastMCP `Context.client_id` or a shared OAuth application ID). Authorize the verified actor against the target resource before preview, execution, or replay.
 4. For TypeScript MCP, pass a raw Zod shape through `withWriteEnvelope(z, { ...fields })` to `registerSafeWriteTool`. For Python, apply `@safe_write_tool` before FastMCP registration.
 5. Return plain JSON from handlers (no raw SDK responses with non-enumerable properties, custom prototypes, `undefined` fields, dataclasses, `datetime`, `UUID`, `Decimal`, or Pydantic models). Pair `projectReceipt`/`resolveReceipt` (or `project_receipt`/`resolve_receipt`) whenever you project receipts; supplying only one throws `validation`.
-6. Pass `ctx.providerKey` (TypeScript) or `write.provider_key` (Python/Rust) to the downstream provider, or commit the business write and receipt in one database transaction. Extend the lease during long writes.
+6. Pass `ctx.providerKey` (TypeScript) or `write.provider_key` (Python/Rust) to the downstream provider. To commit the business write and receipt in one database transaction, use a custom store for SQLite or a request-owned PostgreSQL client. Extend the lease during long writes.
 7. Run [conformance tests](../conformance). Use `verifyWriteSafetyStore` to check a custom TypeScript store. See the [agent rules](agents.md) for the retry and reconciliation behavior.
 
 ## Added in v0.2.0
