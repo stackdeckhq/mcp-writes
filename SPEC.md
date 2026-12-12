@@ -9,9 +9,9 @@ The optional binding context, replay hook, request-scoped PostgreSQL client, and
 | --- | --- | --- | --- |
 | Minimum runtime | Node 22 | Python 3.10 | Rust 1.80 on Unix or Windows |
 | Guard, canonical SHA-256, dry-run, and default JSON receipts | Yes | Yes | Yes |
-| Optional binding context | Yes | Yes | Yes |
+| Optional binding context (direct guards) | Yes | Yes | Yes |
 | Authorization, provider idempotency key, and lease extension | Yes | Yes | Yes |
-| Post-resolution replay hook | Yes | Yes | Application-managed |
+| Post-resolution replay hook (direct guards) | Yes | Yes | Application-managed |
 | Project and resolve compact receipts | Yes | Yes | Default receipts only |
 | Human approval hooks | Yes | Yes | Application-managed |
 | MCP adapter | MCP SDK with Zod | FastMCP, sync and async tools | Application-managed |
