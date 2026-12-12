@@ -24,7 +24,7 @@ With @stackdeck/mcp-writes:  1 charge  ($25.00)  replay: true
 
 - **Exact replays.** A retry with the same `idempotency_key` and canonical input returns the saved receipt (`replay: true`) while the receipt is available.
 - **Conflict detection.** Reusing a key with changed arguments returns `409 conflict` using canonical SHA-256 hashing across TypeScript, Python, and Rust.
-- **Fail-closed leases and provider keys.** An expired lease or an ambiguous handler error keeps the key bound and returns `outcome_unknown`. Pass the handler's scoped provider idempotency key to downstream APIs or commit the write and receipt in one database transaction.
+- **Fail-closed leases and provider keys.** An expired lease or an ambiguous handler error keeps the key bound and returns `outcome_unknown`. Pass the handler's scoped provider idempotency key to downstream APIs. To commit a SQLite write and its receipt in one transaction, use a [custom store](#bring-your-own-database). For PostgreSQL, see [request-owned transactions](SPEC.md#sql-receipt-details).
 - **Zero runtime dependencies.** TypeScript, Python, and Rust ship with zero runtime dependencies and pass one shared conformance suite.
 
 ## Quick starts
@@ -313,6 +313,8 @@ Retry with the same key and input when the error is retryable (`in_progress`, `s
 
 Initialize SQLite and PostgreSQL stores with `init()`. Memory and Redis stores are ready on construction. To use another database, see [Bring your own database](#bring-your-own-database).
 
+Redis deployments need [persistence and a no-eviction policy](SPEC.md#4-claim-ownership-and-retention).
+
 The TypeScript Redis store accepts a `RedisEvalClient` with `eval(script, keys, args)`, plus built-in `nodeRedisClient(redis)` and `ioRedisClient(redis)` helpers from `@stackdeck/mcp-writes/stores/redis`. Python `PostgresStore` accepts an autocommit psycopg/DB-API connection or a `query_fn` callable, and `RedisStore(client, key_prefix=...)` accepts a redis-py client.
 
 Return plain JSON values from handlers (no raw SDK objects with non-enumerable properties, custom prototypes, dataclasses, or Pydantic models), or supply both `projectReceipt`/`resolveReceipt` (`project_receipt`/`resolve_receipt` in Python). The default receipt window is 24 hours. A key with a saved receipt remains spent for seven days from completion. During that period, `expired` means the write already completed and its replay receipt expired. Check current state. Do not resend the write, even with a new idempotency key.
@@ -329,7 +331,7 @@ Already have a database the built-in stores don't cover? Implement `WriteStore` 
 - Once the write completes, `claim` also returns `existing` with the saved record. Keep returning it after the receipt expires, until the spent-key retention deadline passes. A receipt saved as unavailable never expires on its own. It keeps its binding until an operator verifies the outcome and reconciles it.
 - `complete` saves the receipt, but only for the claim token that holds the key. The original owner can still complete after its lease expires. A repeat completion with the token that already completed acknowledges it.
 - `release` frees the key after a failure that happened before any side effect, again only for its own claim token.
-- `extendLease` (`extend_lease` in Python) keeps a long write's lease alive. In one atomic step, check that the key is still pending, the claim token matches, and the lease has not expired. Then set the deadline to the later of the current deadline and the store's time plus the requested lease. Never revive an expired lease or shorten a live one.
+- `extendLease` (`extend_lease` in Python and Rust) keeps a long write's lease alive. In one atomic step, check that the key is still pending, the claim token matches, and the lease has not expired. Then set the deadline to the later of the current deadline and the store's time plus the requested lease. Never revive an expired lease or shorten a live one.
 
 The SQLite, PostgreSQL and Redis stores are working references. Start from their schema and claim logic (`SQLITE_SCHEMA_SQL`, `POSTGRES_SCHEMA_SQL`, `REDIS_CLAIM_LUA`).
 
