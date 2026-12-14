@@ -20,19 +20,19 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 | Human approval hooks | Yes | Yes | Application-managed |
 | MCP adapter | MCP SDK with Zod | FastMCP, sync and async tools | Application-managed |
 | Memory store | Included | Included | Included |
-| SQLite and PostgreSQL stores | Included | Included | SQL schema constants |
-| PostgreSQL client resolver and operator reconciliation | Included | Included | Application-managed |
+| SQLite, PostgreSQL and MySQL stores | Included | Included | SQL schema constants |
+| PostgreSQL and MySQL client resolvers and operator reconciliation | Included | Included | Application-managed |
 | Redis store | Included | Included | Lua script and key encoding helpers |
 | Runtime package dependencies | Zero | Zero | Zero |
 
 ## Adoption
 
 1. Choose the package for the runtime. TypeScript uses `@stackdeck/mcp-writes`. Python and Rust use `stackdeck-mcp-writes`.
-2. Choose a store from the matrix. Initialize SQLite or PostgreSQL with `init()` before handling calls.
+2. Choose a store from the matrix. Initialize SQLite, PostgreSQL or MySQL with `init()` before handling calls.
 3. Derive scope from a verified tenant, workspace, or account identity (never from unverified request metadata such as FastMCP `Context.client_id` or a shared OAuth application ID). Authorize the verified actor against the target resource before preview, execution, or replay.
 4. For TypeScript MCP, pass a raw Zod shape through `withWriteEnvelope(z, { ...fields })` to `registerSafeWriteTool`. For Python, apply `@safe_write_tool` before FastMCP registration.
 5. Return plain JSON from handlers (no raw SDK responses with non-enumerable properties, custom prototypes, `undefined` fields, dataclasses, `datetime`, `UUID`, `Decimal`, or Pydantic models). Pair `projectReceipt`/`resolveReceipt` (or `project_receipt`/`resolve_receipt`) whenever you project receipts; supplying only one throws `validation`.
-6. Pass `ctx.providerKey` (TypeScript) or `write.provider_key` (Python/Rust) to the downstream provider. To commit the business write and receipt in one database transaction, use a custom store for SQLite or a request-owned PostgreSQL client. Extend the lease during long writes.
+6. Pass `ctx.providerKey` (TypeScript) or `write.provider_key` (Python/Rust) to the downstream provider. To commit the business write and receipt in one database transaction, use a custom store for SQLite or a request-owned PostgreSQL or MySQL client. Extend the lease during long writes.
 7. Run [conformance tests](../conformance). Use `verifyWriteSafetyStore` to check a custom TypeScript store. See the [agent rules](agents.md) for the retry and reconciliation behavior.
 
 ## Added in v0.2.0
@@ -40,7 +40,7 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 - When a retry must match server-controlled context, use `bindingContext` (TypeScript) or `binding_context` (Python and Rust) on the direct guard. The context changes the hash. Omission keeps the original hash, and explicit null is included. A mismatch returns `conflict`.
 - For access checks that require the resolved replay result, use `onReplay` or `on_replay` on the TypeScript or Python direct guard. TypeScript captures the callback when `execute` starts. Keep the pre-replay `authorize` check.
 - For Postgres row-level security, use `createPostgresStore({ client: resolveClient })` or `PostgresStore(client=resolve_client)` to resolve a request-owned connection. The application sets and clears the verified tenant context. Set `schemaName` or `schema_name` to point the store to an existing schema. Initialize with a privileged client.
-- Memory, SQLite, and PostgreSQL expose `listStuck` / `list_stuck` and `reconcile` in TypeScript and Python. Use the last row's `cursor` to continue listing. Authorize the operator and confirm the effect with the provider or database. Pass the listed key, input hash, and `revision` when completing or releasing a stuck attempt. Supply a JSON receipt for `complete`. Redis and Rust use application-managed reconciliation. See the [operator contract](../SPEC.md#7-operator-reconciliation).
+- Memory, SQLite, PostgreSQL and MySQL expose `listStuck` / `list_stuck` and `reconcile` in TypeScript and Python. Use the last row's `cursor` to continue listing. Authorize the operator and confirm the effect with the provider or database. Pass the listed key, input hash, and `revision` when completing or releasing a stuck attempt. Supply a JSON receipt for `complete`. Redis and Rust use application-managed reconciliation. See the [operator contract](../SPEC.md#7-operator-reconciliation).
 
 ## First-try API reference and gotchas
 

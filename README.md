@@ -24,7 +24,7 @@ With @stackdeck/mcp-writes:  1 charge  ($25.00)  replay: true
 
 - **Exact replays.** A retry with the same `idempotency_key` and canonical input returns the saved receipt (`replay: true`) while the receipt is available.
 - **Conflict detection.** Reusing a key with changed arguments returns `409 conflict` using canonical SHA-256 hashing across TypeScript, Python, and Rust.
-- **Fail-closed leases and provider keys.** An expired lease or an ambiguous handler error keeps the key bound and returns `outcome_unknown`. Pass the handler's scoped provider idempotency key to downstream APIs. To commit a SQLite write and its receipt in one transaction, use a [custom store](#bring-your-own-database). For PostgreSQL, see [request-owned transactions](SPEC.md#sql-receipt-details).
+- **Fail-closed leases and provider keys.** An expired lease or an ambiguous handler error keeps the key bound and returns `outcome_unknown`. Pass the handler's scoped provider idempotency key to downstream APIs. To commit a SQLite write and its receipt in one transaction, use a [custom store](#bring-your-own-database). For PostgreSQL and MySQL, see [request-owned transactions](SPEC.md#sql-receipt-details).
 - **Zero runtime dependencies.** TypeScript, Python, and Rust ship with zero runtime dependencies and pass one shared conformance suite.
 
 ## Quick starts
@@ -300,8 +300,8 @@ Retry with the same key and input when the error is retryable (`in_progress`, `s
 | Human approval hooks | Yes | Yes | Application-managed |
 | MCP adapter | MCP SDK with Zod | FastMCP, sync and async tools | Application-managed |
 | Memory store | Included | Included | Included |
-| SQLite and PostgreSQL stores | Included | Included | SQL schema constants |
-| PostgreSQL client resolver and operator reconciliation | Included | Included | Application-managed |
+| SQLite, PostgreSQL and MySQL stores | Included | Included | SQL schema constants |
+| PostgreSQL and MySQL client resolvers and operator reconciliation | Included | Included | Application-managed |
 | Redis store | Included | Included | Lua script and key encoding helpers |
 | Runtime package dependencies | Zero | Zero | Zero |
 
@@ -311,7 +311,7 @@ Retry with the same key and input when the error is retryable (`in_progress`, `s
 
 ## Store adapters
 
-Initialize SQLite and PostgreSQL stores with `init()`. Memory and Redis stores are ready on construction. To use another database, see [Bring your own database](#bring-your-own-database).
+Initialize SQLite, PostgreSQL and MySQL stores with `init()`. Memory and Redis stores are ready on construction. To use another database, see [Bring your own database](#bring-your-own-database).
 
 Redis deployments need [persistence and a policy that prevents early key eviction](SPEC.md#4-claim-ownership-and-retention).
 
@@ -333,7 +333,7 @@ Already have a database the built-in stores don't cover? Implement `WriteStore` 
 - `release` frees the key after a failure that happened before any side effect, again only for its own claim token.
 - `extendLease` (`extend_lease` in Python and Rust) keeps a long write's lease alive. In one atomic step, check that the key is still pending, the claim token matches, and the lease has not expired. Then set the deadline to the later of the current deadline and the store's time plus the requested lease. Never revive an expired lease or shorten a live one.
 
-The SQLite, PostgreSQL and Redis stores are working references. Start from their schema and claim logic (`SQLITE_SCHEMA_SQL`, `POSTGRES_SCHEMA_SQL`, `REDIS_CLAIM_LUA`).
+The SQLite, PostgreSQL, MySQL and Redis stores are working references. Start from their schema and claim logic (`SQLITE_SCHEMA_SQL`, `POSTGRES_SCHEMA_SQL`, `MYSQL_SCHEMA_SQL`, `REDIS_CLAIM_LUA`).
 
 ### TypeScript: run the baseline checks
 
@@ -389,9 +389,9 @@ def check_store(store: WriteStore) -> None:
 
 Direct guards can bind extra server-controlled JSON context to the input hash in TypeScript, Python, and Rust. Omit the context to keep the original hash. Explicit JSON `null` is a binding value. Changing context on a spent key returns `conflict`.
 
-Direct TypeScript and Python guards add a replay hook for access checks that need the resolved result. The MCP adapters do not pass binding context or the replay hook. TypeScript captures the hook when `execute` starts. PostgreSQL stores can resolve a tenant-scoped request connection at call time. Python request connections can run concurrently. Set `schemaName` in TypeScript or `schema_name` in Python to select a PostgreSQL schema explicitly.
+Direct TypeScript and Python guards add a replay hook for access checks that need the resolved result. The MCP adapters do not pass binding context or the replay hook. TypeScript captures the hook when `execute` starts. PostgreSQL and MySQL stores can resolve a tenant-scoped request connection at call time. Python request connections can run concurrently. Set `schemaName` in TypeScript or `schema_name` in Python to select a PostgreSQL schema or MySQL database explicitly.
 
-In TypeScript and Python, Memory, SQLite, and PostgreSQL stores can list and reconcile stuck writes. Use the last record's `cursor` to fetch the next page. Pass the record's `revision` along with its key and input hash so an older operator decision cannot change a later attempt. See the [TypeScript guide](packages/mcp-writes/README.md), [Python guide](packages/mcp-writes-py/README.md), [Rust guide](packages/mcp-writes-rs/README.md), and [upgrade notes](CHANGELOG.md#upgrading-from-010).
+In TypeScript and Python, Memory, SQLite, PostgreSQL and MySQL stores can list and reconcile stuck writes. Use the last record's `cursor` to fetch the next page. Pass the record's `revision` along with its key and input hash so an older operator decision cannot change a later attempt. See the [TypeScript guide](packages/mcp-writes/README.md), [Python guide](packages/mcp-writes-py/README.md), [Rust guide](packages/mcp-writes-rs/README.md), and [upgrade notes](CHANGELOG.md#upgrading-from-010).
 
 ## Concurrency stress and overhead
 
