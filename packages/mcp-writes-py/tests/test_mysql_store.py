@@ -30,7 +30,7 @@ class MysqlTests(unittest.TestCase):
         query.assert_called_once_with(MYSQL_SCHEMA_SQL, ())
 
     def test_resolver_once_for_contended_claim(self):
-        query = Mock(side_effect=[[("100",)], 0, 0, [], 0, 1])
+        query = Mock(side_effect=[[("100",)], 0, [], 1])
         resolver = Mock(return_value=query)
         store = MysqlStore(client=resolver)
         self.assertEqual(store.claim(**CLAIM).outcome, "claimed")
@@ -40,19 +40,19 @@ class MysqlTests(unittest.TestCase):
             store.claim(scope="ws_\ud800", operation="op", idempotency_key="k", input_hash="h", claim_token="t", lease_ms=1000)
         self.assertEqual(bad_surrogate.exception.code, "validation")
         self.assertEqual(query.call_args_list[1].args[1][-2:], (100, 110))
-        self.assertIn("receipt_json IS NOT NULL AND retain_until_ms <=", query.call_args.args[0])
-        self.assertEqual(query.call_args_list[2], query.call_args_list[5])
+        self.assertIn("FOR SHARE", query.call_args_list[2].args[0])
+        self.assertEqual(query.call_args_list[1], query.call_args_list[3])
         for overrides in ({"scope": "x "}, {"claim_token": "x" * 129}, {"operation": "x" * 192}):
             self.assertRaises(WriteSafetyError, store.claim, **(CLAIM | overrides))
         resolver.assert_called_once_with()
 
     def test_marker_and_owner_checks(self):
         marker = ("succeeded", "owner", "hash", None, 1, 2, None, 3, 4)
-        query = Mock(side_effect=[0, 0, [marker], 0, [(1,)], 0, [(1,)], 1, 3])
+        query = Mock(side_effect=[0, [marker], 0, [(1,)], 0, [(1,)], 1, 3])
         store = MysqlStore(query)
         self.assertTrue(store.claim(**CLAIM, now_ms=100).record["replayUnavailable"])
         self.assertTrue(store.complete(**OWNED, receipt=None, ttl_ms=1, now_ms=100))
-        self.assertEqual(query.call_args_list[3].args[1][0], "null")
+        self.assertEqual(query.call_args_list[2].args[1][0], "null")
         self.assertTrue(store.extend_lease(**OWNED, lease_ms=1, now_ms=100))
         self.assertTrue(store.release(**OWNED))
         self.assertEqual(store.purge_expired(100), 3)

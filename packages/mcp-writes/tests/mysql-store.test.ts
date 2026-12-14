@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createPool } from "mysql2/promise";
 import { test } from "vitest";
+import { createWriteGuard } from "../src/index.ts";
 import { createMysqlStore, mysql2Client, mysqlSchemaSql, MYSQL_SCHEMA_SQL } from "../src/stores/mysql.ts";
 import { verifyWriteSafetyStore } from "../src/testing.ts";
 import { checkOperatorPagination, checkStaleRevision } from "./operator-vectors.ts";
@@ -42,23 +43,23 @@ test("MySQL migration is one statement and quotes validated identifiers", async 
 });
 
 test("MySQL retries a concurrent deletion with one client and one time sample", async () => {
-  const { store, calls, resolutions } = mock([{ now_ms: "100" }], 0, 0, [], 0, 1);
+  const { store, calls, resolutions } = mock([{ now_ms: "100" }], 0, [], 1);
   assert.equal((await store.claim({ ...claim, nowMs: undefined })).outcome, "claimed");
   assert.equal(resolutions(), 1);
   assert.match(calls[0]?.sql ?? "", /UTC_TIMESTAMP\(3\)/);
   assert.deepEqual(calls[1]?.params.slice(-2), [100, 110]);
-  assert.match(calls[2]?.sql ?? "", /status = 'succeeded' AND receipt_json IS NOT NULL AND retain_until_ms <=/);
-  assert.deepEqual(calls[2], calls[5]);
+  assert.match(calls[2]?.sql ?? "", /FOR SHARE/);
+  assert.deepEqual(calls[1], calls[3]);
 });
 
 test("MySQL preserves unavailable markers, same-owner completion and live longer leases", async () => {
   const marker = { status: "succeeded", receipt_json: null, input_hash: "hash", created_at_ms: 1,
     completed_at_ms: 2, expires_at_ms: 3, retain_until_ms: 4 };
-  const { store, calls } = mock(0, 0, [marker], 0, [{}], 0, [{}], 1, 2);
+  const { store, calls } = mock(0, [marker], 0, [{}], 0, [{}], 1, 2);
   const existing = await store.claim(claim);
   assert.ok(existing.outcome === "existing" && existing.record.replayUnavailable);
   assert.ok((await store.complete({ ...claim, receipt: null, ttlMs: 5 })).updated);
-  assert.equal(calls[3]?.params[0], "null");
+  assert.equal(calls[2]?.params[0], "null");
   assert.ok(await store.extendLease(claim));
   assert.ok((await store.release(claim)).released);
   assert.equal(await store.purgeExpired(100), 2);
@@ -123,6 +124,44 @@ test.skipIf(!url)("live MySQL conformance, concurrent claims and operator vector
     assert.ok(marker);
     assert.ok((await store.reconcile({ ...claim, action: "release", revision: marker.revision, nowMs: 105 })).updated);
     assert.equal((await store.claim({ ...claim, nowMs: undefined })).outcome, "claimed");
+
+    // 10 concurrent caller-owned transactions claiming the same key (fresh burst + replay burst).
+    const txTable = tableName;
+    const bizTable = "biz_" + randomUUID().replaceAll("-", "");
+    await pool.query(`CREATE TABLE ${bizTable} (id INT AUTO_INCREMENT PRIMARY KEY, tag VARCHAR(64) NOT NULL)`);
+    tables.push(bizTable);
+    const runTxBurst = (idemKey: string) => Promise.all(Array.from({ length: 10 }, async (_, idx) => {
+      const conn = await pool.getConnection();
+      try {
+        await conn.beginTransaction();
+        const txStore = createMysqlStore({ client: () => mysql2Client(conn), tableName: txTable });
+        const guard = createWriteGuard({ store: txStore });
+        const out = await guard.execute({
+          operation: "order.create",
+          scope: "tenant",
+          idempotencyKey: idemKey,
+          input: { sku: "abc" },
+          handler: async () => {
+            await conn.query(`INSERT INTO ${bizTable} (tag) VALUES (?)`, [`w${idx}`]);
+            return { ok: true };
+          },
+        });
+        await conn.commit();
+        return out;
+      } catch (err) {
+        await conn.rollback().catch(() => {});
+        throw err;
+      } finally {
+        conn.release();
+      }
+    }));
+    const freshBurst = await runTxBurst("tx-burst-1");
+    assert.equal(freshBurst.filter(o => !o.dryRun && !o.replay).length, 1);
+    assert.equal(freshBurst.filter(o => !o.dryRun && o.replay).length, 9);
+    const [bizRows] = await pool.query(`SELECT COUNT(*) AS c FROM ${bizTable}`) as [{ c: number }[], unknown];
+    assert.equal(Number(bizRows[0]?.c), 1);
+    const replayBurst = await runTxBurst("tx-burst-1");
+    assert.equal(replayBurst.filter(o => !o.dryRun && o.replay).length, 10);
   } finally {
     try {
       for (const table of tables) await pool.query("DROP TABLE " + table);

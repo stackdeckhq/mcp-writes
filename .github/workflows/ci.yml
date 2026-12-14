@@ -36,6 +36,18 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 10
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: mcp_writes_test
+          MYSQL_DATABASE: mcp_writes_test
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pmcp_writes_test"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -54,6 +66,7 @@ jobs:
         env:
           MCP_WRITES_POSTGRES_URL: postgresql://postgres:mcp_writes_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
           MCP_WRITES_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}
+          MCP_WRITES_MYSQL_URL: mysql://root:mcp_writes_test@127.0.0.1:${{ job.services.mysql.ports[3306] }}/mcp_writes_test
           MCP_WRITES_REQUIRE_FASTMCP: "1"
         run: |
           uv run --python 3.12 --with 'fastmcp==4.2.6' --with 'psycopg[binary]==3.3.6' --with 'redis==7.4.0' sh -c '

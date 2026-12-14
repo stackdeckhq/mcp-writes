@@ -765,20 +765,20 @@ class MysqlStore:
                 (scope, operation, idempotency_key, status, claim_token, input_hash, created_at_ms, lease_expires_at_ms)
                 VALUES (%s, %s, %s, 'in_progress', %s, %s, %s, %s)""", (*key, *fields)):
                 return ClaimResult("claimed")
+            # A shared locking read sees the latest committed version without an S -> X lock upgrade.
+            rows = _mysql_rows(query, f"""SELECT {_SQL_FIELDS.format(receipt='receipt_json')} FROM {self._table}
+                WHERE {self._key_where} FOR SHARE""", key)
+            if not rows:
+                continue
+            existing = _decode_claim(rows[0], now)
+            if (existing.outcome != "existing" or not existing.record or existing.record.get("replayUnavailable")
+                    or existing.record["retainUntilMs"] > now):
+                return existing
             if _mysql_count(query, f"""UPDATE {self._table} SET status = 'in_progress', claim_token = %s,
                 input_hash = %s, created_at_ms = %s, lease_expires_at_ms = %s, receipt_json = NULL,
                 completed_at_ms = NULL, expires_at_ms = NULL, retain_until_ms = NULL
                 WHERE {self._key_where} AND {_MYSQL_EXPIRED}""", (*fields, *key, now)):
                 return ClaimResult("claimed")
-            rows = _mysql_rows(query, f"""SELECT {_SQL_FIELDS.format(receipt='receipt_json')} FROM {self._table}
-                WHERE {self._key_where} FOR UPDATE""", key)
-            if not rows:
-                continue
-            existing = _decode_claim(rows[0], now)
-            if (existing.outcome == "existing" and existing.record and not existing.record.get("replayUnavailable")
-                    and existing.record["retainUntilMs"] <= now):
-                continue
-            return existing
         raise WriteSafetyError("store_error", "MySQL claim contended repeatedly.")
 
     def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
@@ -794,7 +794,7 @@ class MysqlStore:
         if _mysql_count(query, f"UPDATE {self._table} SET {_MYSQL_FINISH} WHERE {self._owned_where}", (*fields, *owned)):
             return True
         return bool(_mysql_rows(query, f"""SELECT 1 FROM {self._table} WHERE {self._key_where}
-            AND status = 'succeeded' AND CAST(claim_token AS BINARY) = %s FOR UPDATE""", owned))
+            AND status = 'succeeded' AND CAST(claim_token AS BINARY) = %s FOR SHARE""", owned))
 
     def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool:
         owned = (*_mysql_key(scope, operation, idempotency_key), claim_token)
@@ -810,7 +810,7 @@ class MysqlStore:
             SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, %s) WHERE {where}""",
             (deadline(now, lease_ms, "lease_ms"), *params))
         # Some drivers return zero for an unchanged, already longer lease.
-        return bool(changed or _mysql_rows(query, f"SELECT 1 FROM {self._table} WHERE {where} FOR UPDATE", params))
+        return bool(changed or _mysql_rows(query, f"SELECT 1 FROM {self._table} WHERE {where} FOR SHARE", params))
 
     def purge_expired(self, before_ms: int) -> int:
         return _mysql_count(self._resolve_query(), f"DELETE FROM {self._table} WHERE {_MYSQL_EXPIRED}",

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2 (2026-12-14)
+
+- Fix MySQL InnoDB lock-upgrade deadlocks (`ER_LOCK_DEADLOCK`) when concurrent caller-owned transactions claim or replay an active or completed key. Contended claims now read the committed row with `SELECT ... FOR SHARE` and only run `UPDATE` when a row is actually expired.
+- Add a live MySQL 8.4 service and 10-way concurrent transaction stress test to CI.
+
 ## 0.4.1 (2026-12-14)
 
 - Fix Python sdist test discovery outside the monorepo so PyPI and crates.io publish in sync with npm.

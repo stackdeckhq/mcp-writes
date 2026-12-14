@@ -97,20 +97,20 @@ export function createMysqlStore({ client, tableName = DEFAULT_TABLE, schemaName
           VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?)`, [...key, ...fields]);
                 if (insert.affectedRows === 1)
                     return { outcome: "claimed" };
+                // A shared locking read sees the latest committed version without an S -> X lock upgrade.
+                const { rows } = await db.query(`SELECT * FROM ${table} WHERE ${KEY} FOR SHARE`, key);
+                if (!rows[0])
+                    continue;
+                const prior = sqlClaimRecord(rows[0], now);
+                if (prior.outcome !== "existing" || prior.record.replayUnavailable ||
+                    (prior.record.retainUntilMs ?? prior.record.expiresAtMs) > now) {
+                    return prior;
+                }
                 const replace = await db.query(`UPDATE ${table} SET status = 'in_progress', claim_token = ?, input_hash = ?,
           created_at_ms = ?, lease_expires_at_ms = ?, receipt_json = NULL, completed_at_ms = NULL,
           expires_at_ms = NULL, retain_until_ms = NULL WHERE ${KEY} AND ${EXPIRED}`, [...fields, ...key, now]);
                 if (replace.affectedRows === 1)
                     return { outcome: "claimed" };
-                // A locking read sees the latest committed version even under REPEATABLE READ.
-                const { rows } = await db.query(`SELECT * FROM ${table} WHERE ${KEY} FOR UPDATE`, key);
-                if (!rows[0])
-                    continue;
-                const prior = sqlClaimRecord(rows[0], now);
-                if (prior.outcome === "existing" && !prior.record.replayUnavailable &&
-                    (prior.record.retainUntilMs ?? prior.record.expiresAtMs) <= now)
-                    continue;
-                return prior;
             }
             throw new WriteSafetyError("store_error", "MySQL claim contended repeatedly.");
         },
@@ -124,7 +124,7 @@ export function createMysqlStore({ client, tableName = DEFAULT_TABLE, schemaName
             if (result.affectedRows)
                 return { updated: true };
             const prior = await db.query(`SELECT 1 FROM ${table} WHERE ${KEY}
-        AND status = 'succeeded' AND CAST(claim_token AS BINARY) = ? FOR UPDATE`, owned);
+        AND status = 'succeeded' AND CAST(claim_token AS BINARY) = ? FOR SHARE`, owned);
             return { updated: prior.rows.length > 0 };
         },
         async release(input) {
@@ -139,7 +139,7 @@ export function createMysqlStore({ client, tableName = DEFAULT_TABLE, schemaName
             const result = await db.query(`UPDATE ${table} SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, ?)
         WHERE ${where}`, [deadline(now, input.leaseMs, "leaseMs"), ...params]);
             // Drivers without CLIENT_FOUND_ROWS report zero for a live, already longer lease.
-            return result.affectedRows > 0 || (await db.query(`SELECT 1 FROM ${table} WHERE ${where} FOR UPDATE`, params)).rows.length > 0;
+            return result.affectedRows > 0 || (await db.query(`SELECT 1 FROM ${table} WHERE ${where} FOR SHARE`, params)).rows.length > 0;
         },
         async purgeExpired(beforeMs) {
             const db = await resolve();
