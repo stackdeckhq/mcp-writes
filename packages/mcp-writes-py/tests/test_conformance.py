@@ -420,6 +420,16 @@ class ConformanceTests(unittest.TestCase):
             self.assertFalse(wrapped(100, request, idempotency_key="key")["replay"])
         self.assertEqual(store.size(), 2)
 
+    def test_scope_before_oversized_payload(self):
+        guard = WriteGuard(store=MemoryStore(), max_input_bytes=10)
+
+        @safe_write_tool(guard, name="refund", resolve_scope=lambda *_: None)
+        def refund(order: str):
+            self.fail("unresolved tenant reached handler")
+
+        with self.assertRaisesRegex(Exception, '"code": "forbidden".*"status": 403'):
+            refund("oversized", idempotency_key="key")
+
 
 if __name__ == "__main__":
     unittest.main()

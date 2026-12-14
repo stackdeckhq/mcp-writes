@@ -752,7 +752,6 @@ def safe_write_tool(
             bound = call_signature.bind(*args, **kwargs)
             bound.apply_defaults()
             context = bound.arguments.pop(server_context, None) if server_context else None
-            payload = snapshot_json(dict(bound.arguments), *guard._input_limits)
 
             def handler(data: Any, write: WriteContext) -> Any:
                 call = dict(data)
@@ -762,7 +761,7 @@ def safe_write_tool(
                     call[write_context] = write
                 return fn(**call)
 
-            return payload, context, handler
+            return dict(bound.arguments), context, handler
 
         def flow(payload: dict[str, Any], ctx: Any, correlation: str, handler: ToolHook,
                  idempotency_key: str | None, dry_run: bool, intent: str | None, *, async_mode: bool = False) -> Generator[Any, Any, WriteOutcome]:
@@ -775,6 +774,7 @@ def safe_write_tool(
                 resolved = DEFAULT_SCOPE
             if not isinstance(resolved, str) or not resolved.strip():
                 raise WriteSafetyError("validation", "A non-empty scope is required.", details={"field": "scope"})
+            payload = snapshot_json(payload, *guard._input_limits)
             binding = _OMITTED
             if resolve_binding_context is not None:
                 binding = snapshot_binding_context((yield resolve_binding_context(payload, ctx)), *guard._input_limits)
