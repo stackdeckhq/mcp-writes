@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 (2026-12-14)
+
+- Fix Python sdist test discovery outside the monorepo so PyPI and crates.io publish in sync with npm.
+
 ## 0.4.0 (2026-12-14)
 
 - Export TypeScript HTTP helpers for header extraction, replay responses, retry delays and correlated errors. See [browser and API retries](docs/clients.md).
