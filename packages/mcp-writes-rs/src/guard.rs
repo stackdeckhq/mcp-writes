@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{ErrorCode, HandlerError, WriteSafetyError};
-use crate::json::{canonical_hash_with_context, canonical_json, JsonValue};
+use crate::json::{binding_with_limits, canonical_json, JsonValue, Limits};
 use crate::sha256::sha256_hex;
 use crate::store::{
     deadline, duration, retention, timestamp, ClaimRequest, ClaimResult, CompleteRequest,
@@ -168,6 +168,8 @@ impl<E> From<WriteSafetyError> for RunError<E> {
 pub struct WriteGuard<S: WriteStore> {
     allow_default_scope: bool,
     store: S,
+    input_limits: Limits,
+    receipt_limits: Limits,
     default_lease_ms: i64,
     default_ttl_ms: i64,
     default_retention_ms: i64,
@@ -176,8 +178,19 @@ pub struct WriteGuard<S: WriteStore> {
 
 impl<S: WriteStore> WriteGuard<S> {
     pub fn new(store: S) -> Self {
-        Self { store, allow_default_scope: false, default_lease_ms: DEFAULT_LEASE_MS, default_ttl_ms: DEFAULT_TTL_MS,
+        Self { store, input_limits: Limits::default(), receipt_limits: Limits::default(),
+            allow_default_scope: false, default_lease_ms: DEFAULT_LEASE_MS, default_ttl_ms: DEFAULT_TTL_MS,
             default_retention_ms: DEFAULT_SPENT_KEY_RETENTION_MS, completion_retry_delays_ms: vec![0, 50, 150, 400, 1000] }
+    }
+
+    pub fn with_input_limits(mut self, bytes: usize, nodes: usize) -> Result<Self, WriteSafetyError> {
+        self.input_limits = Limits::new(bytes, nodes)?;
+        Ok(self)
+    }
+
+    pub fn with_receipt_limits(mut self, bytes: usize, nodes: usize) -> Result<Self, WriteSafetyError> {
+        self.receipt_limits = Limits::new(bytes, nodes)?;
+        Ok(self)
     }
 
     pub fn with_completion_retry_delays_ms(mut self, delays: &[u64]) -> Result<Self, WriteSafetyError> {
@@ -283,7 +296,9 @@ impl<S: WriteStore> WriteGuard<S> {
         let ttl_ms = req.ttl_ms.unwrap_or(self.default_ttl_ms);
         let spent_key_retention_ms = retention(ttl_ms, req.spent_key_retention_ms.unwrap_or(self.default_retention_ms.max(ttl_ms)))?;
         let correlation_id = correlation_id.to_owned();
-        let input_hash = canonical_hash_with_context(req.operation, scope, &req.input, req.binding_context.as_ref())?;
+        let input_hash = sha256_hex(binding_with_limits(
+            req.operation, scope, &req.input, req.binding_context.as_ref(), self.input_limits,
+        )?.as_bytes());
         let mut ctx = WriteContext {
             operation: req.operation.to_owned(), scope: scope.to_owned(), idempotency_key: id.map(str::to_owned),
             intent: req.intent.map(str::to_owned), correlation_id: correlation_id.clone(), input_hash: input_hash.clone(),
@@ -357,9 +372,10 @@ impl<S: WriteStore> WriteGuard<S> {
             }
             Err(HandlerError::MayHaveRun(_)) => None,
         };
-        let receipt = result.as_ref().map(|value| default_receipt(value.clone())).unwrap_or(JsonValue::Null);
-        let unavailable = result.is_none() || canonical_json(&receipt).is_err();
-        let failure = |reason| outcome_unknown(if result.is_none() { "handler_failed" } else { reason });
+        let handler_failed = result.is_none();
+        let receipt = result.map(default_receipt).unwrap_or(JsonValue::Null);
+        let unavailable = handler_failed || self.receipt_limits.validate(&receipt).is_err();
+        let failure = |reason| outcome_unknown(if handler_failed { "handler_failed" } else { reason });
         for &delay in &self.completion_retry_delays_ms {
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
@@ -371,9 +387,10 @@ impl<S: WriteStore> WriteGuard<S> {
                 ttl_ms, spent_key_retention_ms, replay_unavailable: unavailable,
             };
             match self.store.complete(complete) {
-                Ok(true) => return match result {
-                    None => Err(outcome_unknown("handler_failed").into()),
-                    Some(result) if !unavailable => {
+                Ok(true) => return match (handler_failed, unavailable) {
+                    (true, _) => Err(outcome_unknown("handler_failed").into()),
+                    (false, false) => {
+                        let result = replay_result(&receipt).ok_or_else(replay_unavailable)?;
                         Ok(WriteOutcome::Committed { replay: false, result, receipt, correlation_id, input_hash })
                     }
                     _ => Err(replay_unavailable().into()),

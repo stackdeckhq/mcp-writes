@@ -22,7 +22,9 @@ pub const SQLITE_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS mcp_write_receip
   retain_until_ms INTEGER,
   PRIMARY KEY (scope, operation, idempotency_key)
 );
-CREATE INDEX IF NOT EXISTS mcp_write_receipts_expires_at_idx ON mcp_write_receipts(expires_at_ms);";
+CREATE INDEX IF NOT EXISTS mcp_write_receipts_expires_at_idx ON mcp_write_receipts(expires_at_ms);
+CREATE INDEX IF NOT EXISTS mcp_write_receipts_retain_until_idx ON mcp_write_receipts(retain_until_ms);
+CREATE INDEX IF NOT EXISTS mcp_write_receipts_stuck_idx ON mcp_write_receipts (created_at_ms, scope COLLATE BINARY, operation COLLATE BINARY, idempotency_key COLLATE BINARY) WHERE receipt_json IS NULL;";
 
 pub const POSTGRES_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS mcp_write_receipts (
   scope TEXT NOT NULL,
@@ -39,7 +41,9 @@ pub const POSTGRES_SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS mcp_write_rece
   retain_until_ms BIGINT,
   PRIMARY KEY (scope, operation, idempotency_key)
 );
-CREATE INDEX IF NOT EXISTS expiry_mcp_write_receipts ON mcp_write_receipts(expires_at_ms);";
+CREATE INDEX IF NOT EXISTS expiry_mcp_write_receipts ON mcp_write_receipts(expires_at_ms);
+CREATE INDEX IF NOT EXISTS retention_mcp_write_receipts ON mcp_write_receipts(retain_until_ms);
+CREATE INDEX IF NOT EXISTS stuck_mcp_write_receipts ON mcp_write_receipts (created_at_ms, scope COLLATE \"C\", operation COLLATE \"C\", idempotency_key COLLATE \"C\") WHERE receipt_json IS NULL;";
 
 pub const REDIS_CLAIM_LUA: &str = concat!("local action = 'claim'\n", include_str!("redis.lua"));
 pub const REDIS_COMPLETE_LUA: &str = concat!("local action = 'complete'\n", include_str!("redis.lua"));
@@ -175,11 +179,19 @@ fn key(scope: &str, operation: &str, id: &str) -> Key {
 #[derive(Default)]
 pub struct MemoryStore {
     records: Mutex<Records>,
+    max_entries: Option<usize>,
 }
 
 impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_entries(max_entries: usize) -> Result<Self, WriteSafetyError> {
+        if max_entries == 0 {
+            return Err(WriteSafetyError::new(ErrorCode::Validation, "max_entries must be positive."));
+        }
+        Ok(Self { max_entries: Some(max_entries), ..Self::default() })
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Records>, WriteSafetyError> {
@@ -189,10 +201,14 @@ impl MemoryStore {
     pub fn purge_expired(&self, before_ms: i64) -> Result<usize, WriteSafetyError> {
         timestamp(before_ms)?;
         let mut records = self.lock()?;
+        Ok(Self::purge_locked(&mut records, before_ms))
+    }
+
+    fn purge_locked(records: &mut Records, before_ms: i64) -> usize {
         let before = records.len();
         records.retain(|_, entry| !matches!(entry, StoredEntry::Succeeded { record, .. }
             if !record.replay_unavailable && record.retain_until_ms <= before_ms));
-        Ok(before - records.len())
+        before - records.len()
     }
 }
 
@@ -209,6 +225,14 @@ impl WriteStore for MemoryStore {
                 return Ok(ClaimResult::InProgress { record: record.clone(), store_now_ms: req.now_ms });
             }
             _ => {}
+        }
+        if let Some(capacity) = self.max_entries {
+            if records.len() >= capacity {
+                Self::purge_locked(&mut records, req.now_ms);
+                if records.len() >= capacity {
+                    return Err(WriteSafetyError::new(ErrorCode::StoreError, "Memory store is at capacity."));
+                }
+            }
         }
         records.insert(key, StoredEntry::InProgress(InProgressRecord {
             claim_token: req.claim_token.to_owned(),

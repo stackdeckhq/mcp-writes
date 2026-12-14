@@ -1,5 +1,6 @@
-import { snapshotJson } from "../canonical.js";
-import { deadline, retention, timestamp } from "../time.js";
+import { snapshotJson, snapshotReceipt } from "../canonical.js";
+import { WriteSafetyError } from "../errors.js";
+import { duration, deadline, retention, timestamp } from "../time.js";
 import { attemptRevision, compareStuckKeys, parseStuckCursor, parseStuckLimit, stuckCursor, stuckKey, validateReconcile } from "./sql-record.js";
 function makeCompositeKey(key) {
     return JSON.stringify([key.scope, key.operation, key.idempotencyKey]);
@@ -11,14 +12,15 @@ function cloneRecord(value) {
  * In-memory atomic WriteStore for tests and single-process local MCP servers.
  * Not shared across processes or restarts.
  */
-export function createMemoryStore() {
+export function createMemoryStore(options = {}) {
+    const capacity = options.maxEntries === undefined ? Infinity : duration(options.maxEntries, "maxEntries");
     const records = new Map();
     const completedTokens = new Map();
     function revisionFor(composite, record) {
         const token = record.status === "in_progress" ? record.claimToken : completedTokens.get(composite);
         return attemptRevision(record, token ?? null);
     }
-    return {
+    const store = {
         claim(input) {
             const composite = makeCompositeKey(input);
             const now = timestamp(input.nowMs ?? Date.now());
@@ -29,6 +31,11 @@ export function createMemoryStore() {
                 existing = undefined;
             }
             if (!existing) {
+                if (records.size >= capacity)
+                    store.purgeExpired(now);
+                if (records.size >= capacity) {
+                    return Promise.reject(new WriteSafetyError("store_error", "Memory store is at capacity."));
+                }
                 records.set(composite, {
                     status: "in_progress",
                     claimToken: input.claimToken,
@@ -65,7 +72,7 @@ export function createMemoryStore() {
             records.set(composite, {
                 status: "succeeded",
                 inputHash: existing.inputHash,
-                receipt: input.replayUnavailable ? null : cloneRecord(snapshotJson(input.receipt)),
+                receipt: input.replayUnavailable ? null : cloneRecord(snapshotReceipt(input.receipt)),
                 ...(input.replayUnavailable ? { replayUnavailable: true } : {}),
                 createdAtMs: existing.createdAtMs,
                 completedAtMs: now,
@@ -186,4 +193,5 @@ export function createMemoryStore() {
             return Promise.resolve({ updated: true });
         },
     };
+    return store;
 }

@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { compareCodePoints, snapshotJson } from "../canonical.js";
+import { compareCodePoints, snapshotJson, snapshotReceipt } from "../canonical.js";
 import { WriteSafetyError } from "../errors.js";
 import { DEFAULT_TTL_MS, deadline, retention, timestamp } from "../time.js";
 const DEFAULT_STUCK_LIMIT = 100;
@@ -146,12 +146,13 @@ export function sqlClaimRecord(row, nowMs) {
     };
 }
 export function serializeReceipt(receipt, unavailable = false) {
-    return unavailable ? null : JSON.stringify(snapshotJson(receipt));
+    return unavailable ? null : JSON.stringify(snapshotReceipt(receipt));
 }
 export function parseReceipt(json) {
     try {
         const receipt = JSON.parse(json);
-        snapshotJson(receipt);
+        // Stored JSON has no shared references and may use a raised guard limit.
+        snapshotJson(receipt, Number.MAX_SAFE_INTEGER, json.length);
         return receipt;
     }
     catch (cause) {

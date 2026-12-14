@@ -23,6 +23,37 @@ REQUEST = dict(operation="refund!", scope="tenant:é 😀", idempotency_key="ref
 
 
 class GuardFailures(unittest.TestCase):
+    def test_sqlite_stuck_plan(self):
+        db = sqlite3.connect(":memory:")
+        try:
+            store = SqliteStore(db)
+            db.executescript(store.schema_sql)
+            statements = []
+            db.set_trace_callback(statements.append)
+            store.list_stuck(now_ms=1)
+            query = next(sql for sql in statements if "ORDER BY" in sql)
+            plan = " ".join(row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + query))
+            self.assertIn("USING INDEX mcp_write_receipts_stuck_idx", plan)
+            self.assertNotIn("TEMP B-TREE", plan)
+        finally:
+            db.close()
+
+    def test_limits(self):
+        store = MemoryStore(max_entries=1)
+        dag = None
+        for _ in range(12):
+            dag = [dag, dag]
+        for data, limits in [(dag, dict(max_input_nodes=16)), ("é", dict(max_input_bytes=3))]:
+            with self.assertRaises(WriteSafetyError) as error:
+                WriteGuard(store=store, **limits).execute(**{**REQUEST, "input_value": data}, handler=lambda *_: self.fail())
+            self.assertEqual(error.exception.code, "validation")
+        guard = WriteGuard(store=store, max_receipt_nodes=3)
+        for key, code in [("a", "replay_unavailable"), ("b", "store_error"), ("a", "replay_unavailable")]:
+            with self.assertRaises(WriteSafetyError) as error:
+                guard.execute(**{**REQUEST, "idempotency_key": key}, handler=lambda *_: True)
+            self.assertEqual(error.exception.code, code)
+        self.assertEqual(len(store.list_stuck()), 1)
+
     def test_recovery_retries(self):
         times = []
 

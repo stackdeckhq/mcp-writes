@@ -1,14 +1,47 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "vitest";
 import { createWriteGuard, isWriteSafetyError } from "../src/index.ts";
-import { createSqliteStore } from "../src/stores/sqlite.ts";
+import { POSTGRES_SCHEMA_SQL } from "../src/stores/postgres.ts";
+import { SQLITE_SCHEMA_SQL, createSqliteStore } from "../src/stores/sqlite.ts";
 import { verifyWriteSafetyStore } from "../src/testing.ts";
 
+test("versioned SQL matches both default schemas", () => {
+  for (const [dialect, schema] of [["postgres", POSTGRES_SCHEMA_SQL], ["sqlite", SQLITE_SCHEMA_SQL]]) {
+    const sql = ["0001_init", "0002_stuck_partial_index"].map(name =>
+      readFileSync(new URL(`../../../migrations/${dialect}/${name}.sql`, import.meta.url), "utf8")
+        .replace(/^--.*$/gm, "").trim());
+    assert.equal(sql.join("\n"), schema);
+  }
+});
+
 describe("SQLite store (node:sqlite)", () => {
+  test("listStuck reads the partial index in order without sorting", async () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      let plan = "";
+      const store = createSqliteStore({ db: {
+        exec: (sql) => { db.exec(sql); },
+        prepare(sql) {
+          if (sql.includes("ORDER BY")) {
+            plan = db.prepare("EXPLAIN QUERY PLAN " + sql).all(1, 100).map(row => row["detail"]).join("\n");
+          }
+          return db.prepare(sql);
+        },
+      } });
+      db.exec(store.schemaSql);
+      await store.listStuck({ nowMs: 1 });
+      assert.match(plan, /USING INDEX mcp_write_receipts_stuck_idx/);
+      assert.doesNotMatch(plan, /TEMP B-TREE/);
+      assert.match(store.schemaSql, /retain_until_idx/);
+    } finally {
+      db.close();
+    }
+  });
+
   test("refuses a different input after a lease expires", async () => {
     const db = new DatabaseSync(":memory:");
     try {

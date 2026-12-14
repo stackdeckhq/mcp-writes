@@ -1,8 +1,11 @@
 export declare function validateIdempotencyKey(value: unknown): string;
 /** Compare two strings by Unicode code point order so JS, Python, and Rust agree. */
 export declare function compareCodePoints(left: string, right: string): number;
+export declare const DEFAULT_JSON_BYTES: number;
+export declare const DEFAULT_JSON_NODES = 1000000;
 /** Capture the same immutable plain JSON value for hashing and tool callbacks. */
-export declare function snapshotJson<I>(value: I): I;
+export declare function snapshotJson<I>(value: I, maxBytes?: number, maxNodes?: number): I;
+export declare function snapshotReceipt<I>(value: I): I;
 /** Deterministic canonical JSON string matching SPEC.md section 3. */
 export declare function canonicalJson(value: unknown): string;
 export interface CanonicalBindingInput {

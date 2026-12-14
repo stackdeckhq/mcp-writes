@@ -9,7 +9,7 @@ const SERVER_NOW = "floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint"
 const MAX_CLAIM_RETRIES = 3;
 const MAX_SAFE_MS = Number.MAX_SAFE_INTEGER;
 const STUCK_ORDER = 'created_at_ms, scope COLLATE "C", operation COLLATE "C", idempotency_key COLLATE "C"';
-const STUCK_WHERE = "((status = 'in_progress' AND lease_expires_at_ms <= observed.now_ms) OR (status = 'succeeded' AND receipt_json IS NULL))";
+const STUCK_WHERE = "receipt_json IS NULL AND ((status = 'in_progress' AND lease_expires_at_ms <= observed.now_ms) OR (status = 'succeeded' AND receipt_json IS NULL))";
 // Match the on-disk row atomically, including any change to its claim token.
 const REVISION_SQL = `'rev1:' || pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
   pg_catalog.concat(status, ':', created_at_ms, ':', lease_expires_at_ms, ':', completed_at_ms, ':', ':' || claim_token),
@@ -67,7 +67,9 @@ export function postgresSchemaSql(tableName = DEFAULT_TABLE_NAME, schemaName?: s
   retain_until_ms BIGINT,
   PRIMARY KEY (scope, operation, idempotency_key)
 );
-CREATE INDEX IF NOT EXISTS expiry_${tableName} ON ${table}(expires_at_ms);`;
+CREATE INDEX IF NOT EXISTS expiry_${tableName} ON ${table}(expires_at_ms);
+CREATE INDEX IF NOT EXISTS retention_${tableName} ON ${table}(retain_until_ms);
+CREATE INDEX IF NOT EXISTS stuck_${tableName} ON ${table} (${STUCK_ORDER}) WHERE receipt_json IS NULL;`;
 }
 
 export const POSTGRES_SCHEMA_SQL = postgresSchemaSql();
@@ -88,21 +90,21 @@ export function createPostgresStore(options: PostgresStoreOptions): PostgresWrit
   const ownedWhere = `${keyWhere} AND status = 'in_progress' AND claim_token = $4`;
   const claimNow = `COALESCE($6::bigint, ${SERVER_NOW})`;
 
-  const claimSql = `INSERT INTO ${table} AS stored (
+  const claimSql = `WITH observed AS MATERIALIZED (SELECT ${claimNow} AS now_ms)
+  INSERT INTO ${table} AS stored (
     scope, operation, idempotency_key, status, claim_token, input_hash,
     created_at_ms, lease_expires_at_ms
   ) SELECT $1, $2, $3, 'in_progress', $4, $5, observed.now_ms, observed.now_ms + $7::bigint
-    FROM (SELECT ${claimNow} AS now_ms) AS observed
+    FROM observed
     WHERE observed.now_ms BETWEEN 0 AND ${MAX_SAFE_MS} - $7::bigint
   ON CONFLICT (scope, operation, idempotency_key) DO UPDATE SET
     status = 'in_progress',
     claim_token = EXCLUDED.claim_token,
     input_hash = EXCLUDED.input_hash,
-    created_at_ms = ${claimNow},
-    lease_expires_at_ms = ${claimNow} + $7::bigint,
+    created_at_ms = EXCLUDED.created_at_ms,
+    lease_expires_at_ms = EXCLUDED.lease_expires_at_ms,
     receipt_json = NULL, completed_at_ms = NULL, expires_at_ms = NULL, retain_until_ms = NULL
-  WHERE stored.status = 'succeeded' AND stored.receipt_json IS NOT NULL AND stored.retain_until_ms <= ${claimNow}
-    AND ${claimNow} BETWEEN 0 AND ${MAX_SAFE_MS} - $7::bigint
+  WHERE stored.status = 'succeeded' AND stored.receipt_json IS NOT NULL AND stored.retain_until_ms <= EXCLUDED.created_at_ms
   RETURNING 1`;
 
   return {
@@ -110,11 +112,12 @@ export function createPostgresStore(options: PostgresStoreOptions): PostgresWrit
 
     async init() {
       const client = await resolveClient();
-      await client.query(schemaSql);
-      await client.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS retain_until_ms BIGINT;
-        UPDATE ${table} SET retain_until_ms = GREATEST(expires_at_ms, completed_at_ms + ${DEFAULT_SPENT_KEY_RETENTION_MS})
-          WHERE status = 'succeeded' AND retain_until_ms IS NULL;
-        CREATE INDEX IF NOT EXISTS retention_${tableName} ON ${table}(retain_until_ms);`);
+      const [create = "", ...indexes] = schemaSql.split(";");
+      await client.query(create);
+      await client.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS retain_until_ms BIGINT`);
+      await client.query(`UPDATE ${table} SET retain_until_ms = GREATEST(expires_at_ms, completed_at_ms + ${DEFAULT_SPENT_KEY_RETENTION_MS})
+          WHERE status = 'succeeded' AND retain_until_ms IS NULL`);
+      for (const sql of indexes) if (sql.trim()) await client.query(sql.trim());
     },
 
     async claim(input): Promise<ClaimResult> {
@@ -170,9 +173,10 @@ export function createPostgresStore(options: PostgresStoreOptions): PostgresWrit
       deadline(input.nowMs ?? Date.now(), input.leaseMs, "leaseMs");
       const client = await resolveClient();
       const now = `COALESCE($5::bigint, ${SERVER_NOW})`;
-      const result = await client.query(`UPDATE ${table} SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, ${now} + $6::bigint)
-        WHERE ${ownedWhere} AND lease_expires_at_ms > ${now}
-        AND ${now} BETWEEN 0 AND ${MAX_SAFE_MS} - $6::bigint RETURNING idempotency_key`,
+      const result = await client.query(`WITH observed AS MATERIALIZED (SELECT ${now} AS now_ms)
+        UPDATE ${table} SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, observed.now_ms + $6::bigint)
+        FROM observed WHERE ${ownedWhere} AND lease_expires_at_ms > observed.now_ms
+        AND observed.now_ms BETWEEN 0 AND ${MAX_SAFE_MS} - $6::bigint RETURNING idempotency_key`,
       [...parameters(input), input.claimToken, input.nowMs ?? null, input.leaseMs]);
       return result.rows.length > 0;
     },

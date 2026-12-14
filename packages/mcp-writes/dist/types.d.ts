@@ -171,6 +171,10 @@ export interface WriteGuardEvent {
     readonly inputHash: string;
 }
 export interface WriteGuardOptions {
+    maxInputBytes?: number;
+    maxInputNodes?: number;
+    maxReceiptBytes?: number;
+    maxReceiptNodes?: number;
     completionRetryDelaysMs?: readonly number[];
     onEvent?: (event: WriteGuardEvent) => void | Promise<void>;
     allowDefaultScope?: boolean;
@@ -231,5 +235,6 @@ export interface CommittedWriteResult<R, Receipt = unknown> {
 }
 export type WriteOutcome<R, P = unknown, Receipt = unknown> = DryRunWriteResult<P> | CommittedWriteResult<R, Receipt>;
 export interface WriteGuard {
+    snapshotInput?<I>(value: I): I;
     execute<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>>(options: ExecuteWriteOptions<I, R, P, Receipt>): Promise<WriteOutcome<R, P, Receipt>>;
 }

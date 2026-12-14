@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any, TypedDict, get_origin, get_type_hints
 
-from .canonical import _OMITTED, canonical_json, hash_snapshot, snapshot_binding_context, snapshot_json, validate_idempotency_key
+from .canonical import DEFAULT_JSON_BYTES, DEFAULT_JSON_NODES, _OMITTED, canonical_json, hash_snapshot, snapshot_binding_context, snapshot_json, validate_idempotency_key
 from .errors import PreEffectError, WriteSafetyError, WriteToolError
 from .stores import AsyncWriteStore, SqliteStore, WriteStore
 from .timing import DEFAULT_TTL_MS, current_ms, deadline, duration, retention
@@ -323,7 +323,11 @@ class WriteGuard:
         on_event: Callable[[WriteGuardEvent], None | Awaitable[None]] | None = None,
         clock: Callable[[], int] | None = None, generate_id: Callable[[str], str] = _default_generate_id,
         allow_default_scope: bool = False,
+        max_input_bytes: int = DEFAULT_JSON_BYTES, max_input_nodes: int = DEFAULT_JSON_NODES,
+        max_receipt_bytes: int = DEFAULT_JSON_BYTES, max_receipt_nodes: int = DEFAULT_JSON_NODES,
     ) -> None:
+        self._input_limits = (duration(max_input_bytes, "max_input_bytes"), duration(max_input_nodes, "max_input_nodes"))
+        self._receipt_limits = (duration(max_receipt_bytes, "max_receipt_bytes"), duration(max_receipt_nodes, "max_receipt_nodes"))
         self._store = store
         self._on_event = on_event
         self._delays = tuple(completion_retry_delays_ms)
@@ -371,8 +375,8 @@ class WriteGuard:
             scope = DEFAULT_SCOPE
         # Snapshot now, even when the caller awaits execute_async later.
         try:
-            flow = self._flow(correlation_id=cid, input_value=snapshot_json(input_value),
-                              binding_context=snapshot_binding_context(binding_context), scope=scope, **options)
+            flow = self._flow(correlation_id=cid, input_value=snapshot_json(input_value, *self._input_limits),
+                              binding_context=snapshot_binding_context(binding_context, *self._input_limits), scope=scope, **options)
         except WriteSafetyError as error:
             error.correlation_id = cid
             raise
@@ -593,7 +597,7 @@ class WriteGuard:
                     projected = projected_outcome
             else:
                 projected = {"kind": "write_receipt", "version": 1, "value": result}
-            receipt = snapshot_json(projected)
+            receipt = snapshot_json(projected, *self._receipt_limits)
         except (Exception, asyncio.CancelledError) as exc:
             receipt = None
             projection_error = exc
@@ -728,7 +732,7 @@ def safe_write_tool(
             bound = call_signature.bind(*args, **kwargs)
             bound.apply_defaults()
             context = bound.arguments.pop(server_context, None) if server_context else None
-            payload = snapshot_json(dict(bound.arguments))
+            payload = snapshot_json(dict(bound.arguments), *guard._input_limits)
 
             def handler(data: Any, write: WriteContext) -> Any:
                 call = dict(data)
@@ -753,7 +757,7 @@ def safe_write_tool(
                 raise WriteSafetyError("validation", "A non-empty scope is required.", details={"field": "scope"})
             binding = _OMITTED
             if resolve_binding_context is not None:
-                binding = snapshot_binding_context((yield resolve_binding_context(payload, ctx)))
+                binding = snapshot_binding_context((yield resolve_binding_context(payload, ctx)), *guard._input_limits)
             return (yield from guard._flow(operation=name if operation is None else operation,
                 input_value=payload, handler=handler, scope=resolved, correlation_id=correlation,
                 binding_context=binding, on_replay=on_replay,

@@ -16,10 +16,10 @@ from os import PathLike
 from typing import Any, ContextManager, Literal, NoReturn, Protocol
 from urllib.parse import quote
 
-from .canonical import MAX_SAFE_INTEGER, _OMITTED, snapshot_json
+from .canonical import _FrozenDict, _FrozenList, MAX_SAFE_INTEGER, _OMITTED, snapshot_json
 from .errors import WriteSafetyError
 from .redis_script import REDIS_CLAIM_LUA, REDIS_COMPLETE_LUA, REDIS_EXTEND_LEASE_LUA, REDIS_RELEASE_LUA
-from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, current_ms, deadline, retention, timestamp
+from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, current_ms, deadline, duration, retention, timestamp
 
 TABLE_NAME_PATTERN = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 DEFAULT_TABLE_NAME = "mcp_write_receipts"
@@ -28,7 +28,7 @@ _SQL_FIELDS = """status, claim_token, input_hash, {receipt} AS receipt_json, cre
     completed_at_ms, lease_expires_at_ms, expires_at_ms, retain_until_ms"""
 _STUCK_FIELDS = """scope, operation, idempotency_key, input_hash, status,
     created_at_ms, lease_expires_at_ms, completed_at_ms, claim_token"""
-_STUCK_WHERE = """((status = 'in_progress' AND lease_expires_at_ms <= {now})
+_STUCK_WHERE = """receipt_json IS NULL AND ((status = 'in_progress' AND lease_expires_at_ms <= {now})
     OR (status = 'succeeded' AND receipt_json IS NULL))"""
 _SQLITE_STUCK_ORDER = "created_at_ms, scope COLLATE BINARY, operation COLLATE BINARY, idempotency_key COLLATE BINARY"
 _PG_STUCK_ORDER = 'created_at_ms, scope COLLATE "C", operation COLLATE "C", idempotency_key COLLATE "C"'
@@ -85,6 +85,8 @@ def _table_sql(table_name: str, clock_type: str, receipt_type: str) -> str:
 def sqlite_schema_sql(table_name: str = DEFAULT_TABLE_NAME) -> str:
     return _table_sql(_validate_table_name(table_name), "INTEGER", "TEXT") + (
         f"\nCREATE INDEX IF NOT EXISTS {table_name}_expires_at_idx ON {table_name}(expires_at_ms);"
+        f"\nCREATE INDEX IF NOT EXISTS {table_name}_retain_until_idx ON {table_name}(retain_until_ms);"
+        f"\nCREATE INDEX IF NOT EXISTS {table_name}_stuck_idx ON {table_name} ({_SQLITE_STUCK_ORDER}) WHERE receipt_json IS NULL;"
     )
 
 
@@ -101,6 +103,8 @@ def postgres_schema_sql(table_name: str = DEFAULT_TABLE_NAME, schema_name: str |
     table = _postgres_table(table_name, schema_name)
     return _table_sql(table, "BIGINT", "JSONB") + (
         f"\nCREATE INDEX IF NOT EXISTS expiry_{table_name} ON {table}(expires_at_ms);"
+        f"\nCREATE INDEX IF NOT EXISTS retention_{table_name} ON {table}(retain_until_ms);"
+        f"\nCREATE INDEX IF NOT EXISTS stuck_{table_name} ON {table} ({_PG_STUCK_ORDER}) WHERE receipt_json IS NULL;"
     )
 
 
@@ -160,7 +164,14 @@ def _now(now_ms: int | None) -> int:
 
 
 def _receipt_json(receipt: Any, unavailable: bool) -> str | None:
-    return None if unavailable else json.dumps(snapshot_json(receipt), ensure_ascii=False, allow_nan=False)
+    if unavailable:
+        return None
+    # Guard snapshots have already passed the caller's configured limits.
+    if type(receipt) is str:
+        snapshot_json(receipt, MAX_SAFE_INTEGER, 1)
+    elif type(receipt) not in (_FrozenDict, _FrozenList):
+        receipt = snapshot_json(receipt)
+    return json.dumps(receipt, ensure_ascii=False, allow_nan=False)
 
 
 def _reject_non_finite(_: str) -> NoReturn:
@@ -184,7 +195,7 @@ def _decode_receipt(encoded: str | None) -> Any:
         return None
     try:
         receipt = json.loads(encoded, parse_constant=_reject_non_finite, parse_float=_receipt_float, parse_int=_receipt_int)
-        snapshot_json(receipt)
+        snapshot_json(receipt, MAX_SAFE_INTEGER, len(encoded))
         return receipt
     except (ValueError, RecursionError, WriteSafetyError) as exc:
         raise WriteSafetyError("store_error", "Store returned an invalid receipt.") from exc
@@ -306,7 +317,8 @@ def _decode_claim(row: Sequence[Any], now_ms: int) -> ClaimResult:
 
 
 class MemoryStore:
-    def __init__(self) -> None:
+    def __init__(self, *, max_entries: int | None = None) -> None:
+        self._capacity = None if max_entries is None else duration(max_entries, "max_entries")
         self._lock = threading.Lock()
         self._records: dict[tuple[str, str, str], dict[str, Any]] = {}
 
@@ -323,6 +335,10 @@ class MemoryStore:
                 existing = None
             if existing is not None:
                 return ClaimResult("in_progress", copy.deepcopy(existing), now_ms=now)
+            if self._capacity is not None and len(self._records) >= self._capacity:
+                self._purge_locked(now)
+                if len(self._records) >= self._capacity:
+                    raise WriteSafetyError("store_error", "Memory store is at capacity.")
             self._records[key] = dict(status="in_progress", claimToken=claim_token, inputHash=input_hash,
                                       createdAtMs=now, leaseExpiresAtMs=expires)
             return ClaimResult("claimed")
@@ -374,11 +390,14 @@ class MemoryStore:
     def purge_expired(self, before_ms: int) -> int:
         timestamp(before_ms, "before_ms")
         with self._lock:
-            keys = [key for key, rec in self._records.items()
-                    if rec["status"] == "succeeded" and not rec.get("replayUnavailable") and rec["retainUntilMs"] <= before_ms]
-            for key in keys:
-                del self._records[key]
-            return len(keys)
+            return self._purge_locked(before_ms)
+
+    def _purge_locked(self, before_ms: int) -> int:
+        keys = [key for key, rec in self._records.items()
+                if rec["status"] == "succeeded" and not rec.get("replayUnavailable") and rec["retainUntilMs"] <= before_ms]
+        for key in keys:
+            del self._records[key]
+        return len(keys)
 
     def size(self) -> int:
         with self._lock:
@@ -460,15 +479,16 @@ class SqliteStore:
 
     def init(self) -> None:
         with self._transaction() as db:
-            for statement in self.schema_sql.split(";"):
-                if statement.strip():
-                    db.execute(statement)
+            create, *indexes = self.schema_sql.split(";")
+            db.execute(create)
             if not db.execute(f"SELECT name FROM pragma_table_info('{self._table}') WHERE name = 'retain_until_ms'").fetchone():
                 db.execute(f"ALTER TABLE {self._table} ADD COLUMN retain_until_ms INTEGER")
             db.execute(f"""UPDATE {self._table}
                 SET retain_until_ms = MAX(expires_at_ms, completed_at_ms + {DEFAULT_SPENT_KEY_RETENTION_MS})
                 WHERE status = 'succeeded' AND retain_until_ms IS NULL""")
-            db.execute(f"CREATE INDEX IF NOT EXISTS {self._table}_retain_until_idx ON {self._table}(retain_until_ms)")
+            for statement in indexes:
+                if statement.strip():
+                    db.execute(statement)
 
     def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
               claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult:
@@ -620,19 +640,19 @@ class PostgresStore:
             query = _pg_query_adapter(source, threading.Lock())
             self._resolve_query = lambda: query
         self._table = _postgres_table(table_name, schema_name)
-        self._table_name = table_name
         self.schema_sql = postgres_schema_sql(table_name, schema_name)
 
     def init(self) -> None:
         query = self._resolve_query()
-        for statement in self.schema_sql.split(";"):
-            if statement.strip():
-                query(statement, ())
+        create, *indexes = self.schema_sql.split(";")
+        query(create, ())
         query(f"ALTER TABLE {self._table} ADD COLUMN IF NOT EXISTS retain_until_ms BIGINT", ())
         query(f"""UPDATE {self._table}
             SET retain_until_ms = GREATEST(expires_at_ms, completed_at_ms + {DEFAULT_SPENT_KEY_RETENTION_MS})
             WHERE status = 'succeeded' AND retain_until_ms IS NULL""", ())
-        query(f"CREATE INDEX IF NOT EXISTS retention_{self._table_name} ON {self._table}(retain_until_ms)", ())
+        for statement in indexes:
+            if statement.strip():
+                query(statement.strip(), ())
 
     def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
               claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult:
@@ -641,21 +661,19 @@ class PostgresStore:
         observed = f"COALESCE(%s::bigint, {_PG_NOW})"
         key = (scope, operation, idempotency_key)
         for _ in range(3):
-            rows = query(f"""INSERT INTO {self._table} AS stored (
+            rows = query(f"""WITH observed AS MATERIALIZED (SELECT {observed} AS now_ms)
+            INSERT INTO {self._table} AS stored (
                 scope, operation, idempotency_key, status, claim_token, input_hash, created_at_ms, lease_expires_at_ms
             ) SELECT %s, %s, %s, 'in_progress', %s, %s, observed.now_ms, observed.now_ms + %s::bigint
-                FROM (SELECT {observed} AS now_ms) AS observed
+                FROM observed
                 WHERE observed.now_ms BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint
             ON CONFLICT (scope, operation, idempotency_key) DO UPDATE SET
                 status = 'in_progress', claim_token = EXCLUDED.claim_token, input_hash = EXCLUDED.input_hash,
-                created_at_ms = {observed},
-                lease_expires_at_ms = {observed} + %s::bigint,
+                created_at_ms = EXCLUDED.created_at_ms,
+                lease_expires_at_ms = EXCLUDED.lease_expires_at_ms,
                 receipt_json = NULL, completed_at_ms = NULL, expires_at_ms = NULL, retain_until_ms = NULL
-            WHERE stored.status = 'succeeded' AND stored.receipt_json IS NOT NULL AND stored.retain_until_ms <= {observed}
-                AND {observed} BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint
-            RETURNING 1""",
-                (*key, claim_token, input_hash, lease_ms, now_ms, lease_ms, now_ms, now_ms, lease_ms,
-                 now_ms, now_ms, lease_ms))
+            WHERE stored.status = 'succeeded' AND stored.receipt_json IS NOT NULL AND stored.retain_until_ms <= EXCLUDED.created_at_ms
+            RETURNING 1""", (now_ms, *key, claim_token, input_hash, lease_ms, lease_ms))
             if rows:
                 return ClaimResult("claimed")
             fields = _SQL_FIELDS.format(receipt="receipt_json::text")
@@ -699,10 +717,11 @@ class PostgresStore:
         deadline(_now(now_ms), lease_ms, "lease_ms")
         now = f"COALESCE(%s::bigint, {_PG_NOW})"
         query = self._resolve_query()
-        return bool(query(f"""UPDATE {self._table} SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, {now} + %s::bigint)
-            WHERE {self._owned_where} AND lease_expires_at_ms > {now}
-            AND {now} BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint RETURNING idempotency_key""",
-            (now_ms, lease_ms, scope, operation, idempotency_key, claim_token, now_ms, now_ms, lease_ms)))
+        return bool(query(f"""WITH observed AS MATERIALIZED (SELECT {now} AS now_ms)
+            UPDATE {self._table} SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, observed.now_ms + %s::bigint)
+            FROM observed WHERE {self._owned_where} AND lease_expires_at_ms > observed.now_ms
+            AND observed.now_ms BETWEEN 0 AND {MAX_SAFE_INTEGER} - %s::bigint RETURNING idempotency_key""",
+            (now_ms, lease_ms, scope, operation, idempotency_key, claim_token, lease_ms)))
 
     def purge_expired(self, before_ms: int) -> int:
         query = self._resolve_query()

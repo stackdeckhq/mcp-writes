@@ -60,6 +60,14 @@ Binding context is outside the MCP argument envelope. The tuple and provider key
 
 Examples and hashes are in [conformance/canonical-hash.json](conformance/canonical-hash.json).
 
+### Resource limits
+
+Each business input, binding context and receipt defaults to 16 MiB of canonical UTF-8 JSON and 1,000,000 nodes. Count each JSON value including the root and containers. Count every occurrence of shared values. Keys, delimiters and escapes contribute bytes. Keys do not add nodes. The binding envelope is excluded. The default receipt includes its wrapper.
+
+Use positive integers for `maxInputBytes`, `maxInputNodes`, `maxReceiptBytes` and `maxReceiptNodes` in TypeScript or their snake_case equivalents in Python. Rust provides `with_input_limits(bytes, nodes)` and `with_receipt_limits(bytes, nodes)`. An oversized input or binding context fails with `validation` before claiming. After the handler succeeds, an oversized receipt follows the projection failure path. Persist the terminal unavailable marker and return `replay_unavailable`. If persistence fails, the usual completion recovery rules apply.
+
+Memory stores are unbounded by default. Set `maxEntries` in TypeScript, `max_entries` in Python or `MemoryStore::with_max_entries` in Rust. At capacity, a new claim can reclaim completed entries past spent-key retention. If still full, return `store_error`. Preserve existing keys, including expired leases, unavailable markers and retained spent keys.
+
 ## 4. Claim ownership and retention
 
 A pending record holds its original input hash, creation time, current claim token, and lease deadline. A succeeded record holds the original input hash, completion time, receipt deadline, and spent-key deadline. It holds either a receipt or a terminal marker for an unavailable receipt.
@@ -80,6 +88,8 @@ Starts with the configured prefix, which defaults to `mcp-writes:`. Encode each 
 The scripts store receipt JSON in an opaque UTF-8 hash field. They inspect record status and required fields before mutation. Invalid records return `store_error`. Reconcile any pre-release Redis records before upgrading. The upgrade changes both the record format and the encoding of keys containing punctuation such as `!`.
 
 ### SQL receipt details
+
+For a new default table, run `0001_init.sql` then `0002_stuck_partial_index.sql` from `migrations/postgres/` or `migrations/sqlite/` as the schema owner. The application can skip `init()`. Existing installations with the retention column can apply both files idempotently. For older tables, upgrade the retention column with privileged `init()` first. On busy PostgreSQL tables, use the concurrent index form described in the second file outside a transaction. The schema exports include expiry, retention and ordered partial indexes. PostgreSQL initialization submits one statement per call. Claims and lease extensions sample the server clock once per statement.
 
 Initialize the store before handling requests. SQLite store calls use a connection outside application transactions. With a static PostgreSQL client, use independently committed statements. With a resolver, the adapter resolves one client per store operation and uses it for every query in that operation. The application owns connection lifetime, tenant setup, and transaction boundaries. For a database-only effect, commit the business write and receipt together. For an external effect, commit claims separately so a rollback cannot clear a claim after an external write.
 

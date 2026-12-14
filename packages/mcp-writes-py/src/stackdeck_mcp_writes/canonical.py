@@ -9,6 +9,8 @@ from typing import Any
 from .errors import WriteSafetyError
 
 IDEMPOTENCY_KEY_PATTERN = re.compile(r"^[\x21-\x7E]{1,200}$")
+DEFAULT_JSON_BYTES = 16 * 1024 * 1024
+DEFAULT_JSON_NODES = 1_000_000
 MAX_SAFE_INTEGER = 2**53 - 1
 _OMITTED = object()
 
@@ -47,13 +49,34 @@ def _valid_string(value: str) -> str:
     return value
 
 
-def _snapshot(value: Any, seen: set[int]) -> Any:
+class _Budget:
+    def __init__(self, max_bytes: int, max_nodes: int):
+        self.remaining = max_bytes
+        self.nodes = max_nodes
+
+    def charge(self, size: int) -> None:
+        self.remaining -= size
+        if self.remaining < 0 or self.nodes < 0:
+            raise WriteSafetyError("validation", "JSON exceeds the byte or node limit.")
+
+    def string(self, value: str) -> str:
+        self.charge(len(value) + 2)
+        _valid_string(value)
+        self.charge(len(_serialize(value).encode("utf-8")) - len(value) - 2)
+        return value
+
+
+def _snapshot(value: Any, seen: set[int], budget: _Budget) -> Any:
+    budget.nodes -= 1
+    budget.charge(0)
     if value is None or type(value) is bool:
+        budget.charge(5 if value is False else 4)
         return value
     if type(value) is str:
-        return _valid_string(value)
+        return budget.string(value)
     if type(value) is int:
         if abs(value) <= MAX_SAFE_INTEGER:
+            budget.charge(len(str(value)))
             return value
         try:
             value = float(value)
@@ -65,6 +88,7 @@ def _snapshot(value: Any, seen: set[int]) -> Any:
                 "validation",
                 "Write input must contain only finite JSON numbers.",
             )
+        budget.charge(len(_float_json(value)))
         return value
     obj_id = id(value)
     if obj_id in seen:
@@ -73,16 +97,20 @@ def _snapshot(value: Any, seen: set[int]) -> Any:
         raise WriteSafetyError("validation", "Write input is nested too deeply.")
     seen.add(obj_id)
     try:
+        if type(value) in (list, _FrozenList, dict, _FrozenDict):
+            budget.charge(2 + max(0, len(value) - 1))
         if type(value) in (list, _FrozenList):
             items = list.__new__(_FrozenList)
-            list.__init__(items, (_snapshot(item, seen) for item in value))
+            list.__init__(items, (_snapshot(item, seen, budget) for item in value))
             return items
         if type(value) in (dict, _FrozenDict):
             out = {}
             for key, item in value.items():
                 if type(key) is not str:
                     raise WriteSafetyError("validation", "Object keys must be strings.")
-                out[_valid_string(key)] = _snapshot(item, seen)
+                budget.charge(1)
+                budget.string(key)
+                out[key] = _snapshot(item, seen, budget)
             result = dict.__new__(_FrozenDict)
             dict.__init__(result, out)
             return result
@@ -91,8 +119,8 @@ def _snapshot(value: Any, seen: set[int]) -> Any:
         seen.remove(obj_id)
 
 
-def snapshot_json(value: Any) -> Any:
-    return _snapshot(value, set())
+def snapshot_json(value: Any, max_bytes: int = DEFAULT_JSON_BYTES, max_nodes: int = DEFAULT_JSON_NODES) -> Any:
+    return _snapshot(value, set(), _Budget(max_bytes, max_nodes))
 
 
 def _float_json(value: float) -> str:
@@ -127,8 +155,8 @@ def canonical_json(value: Any) -> str:
     return _serialize(snapshot_json(value))
 
 
-def snapshot_binding_context(value: Any) -> Any:
-    return _OMITTED if value is _OMITTED else snapshot_json(value)
+def snapshot_binding_context(value: Any, max_bytes: int = DEFAULT_JSON_BYTES, max_nodes: int = DEFAULT_JSON_NODES) -> Any:
+    return _OMITTED if value is _OMITTED else snapshot_json(value, max_bytes, max_nodes)
 
 
 def canonical_binding_json(operation: str, scope: str, input_value: Any, *, binding_context: Any = _OMITTED) -> str:

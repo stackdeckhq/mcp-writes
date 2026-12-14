@@ -2,6 +2,9 @@
 
 ## Unreleased (v0.3.0)
 
+- Add versioned PostgreSQL and SQLite migrations, retention indexes and partial indexes for stuck writes. PostgreSQL initialization sends single statements and lease operations use one clock reading per statement.
+- Bound inputs and receipts by canonical UTF-8 size and node count in all three guards. Oversized receipts preserve the completed key. Memory stores now support optional capacity limits.
+
 - Configure completion retries in all three guards. The default now allows five attempts over 1.6 seconds of backoff. Rust refreshes the timestamp on every attempt.
 - Preserve handler failure diagnostics if saving the unavailable receipt marker fails. Omitted spent-key retention now grows with long TTLs, including during reconciliation.
 - TypeScript and Python wrap unexpected approval outages as retryable store errors and offer optional guard lifecycle events without exposing write payloads.

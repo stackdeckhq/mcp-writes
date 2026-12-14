@@ -1,5 +1,6 @@
-import { snapshotJson } from "../canonical.ts";
-import { deadline, retention, timestamp } from "../time.ts";
+import { snapshotJson, snapshotReceipt } from "../canonical.ts";
+import { WriteSafetyError } from "../errors.ts";
+import { duration, deadline, retention, timestamp } from "../time.ts";
 import type {
   ClaimInput,
   ClaimResult,
@@ -40,7 +41,8 @@ function cloneRecord<T>(value: T): T {
  * In-memory atomic WriteStore for tests and single-process local MCP servers.
  * Not shared across processes or restarts.
  */
-export function createMemoryStore(): MemoryWriteStore {
+export function createMemoryStore(options: { maxEntries?: number } = {}): MemoryWriteStore {
+  const capacity = options.maxEntries === undefined ? Infinity : duration(options.maxEntries, "maxEntries");
   const records = new Map<string, StoreRecord>();
   const completedTokens = new Map<string, string>();
 
@@ -49,7 +51,7 @@ export function createMemoryStore(): MemoryWriteStore {
     return attemptRevision(record, token ?? null);
   }
 
-  return {
+  const store: MemoryWriteStore = {
     claim(input: ClaimInput): Promise<ClaimResult> {
       const composite = makeCompositeKey(input);
       const now = timestamp(input.nowMs ?? Date.now());
@@ -61,6 +63,10 @@ export function createMemoryStore(): MemoryWriteStore {
         existing = undefined;
       }
       if (!existing) {
+        if (records.size >= capacity) store.purgeExpired(now);
+        if (records.size >= capacity) {
+          return Promise.reject(new WriteSafetyError("store_error", "Memory store is at capacity."));
+        }
         records.set(composite, {
           status: "in_progress",
           claimToken: input.claimToken,
@@ -103,7 +109,7 @@ export function createMemoryStore(): MemoryWriteStore {
       records.set(composite, {
         status: "succeeded",
         inputHash: existing.inputHash,
-        receipt: input.replayUnavailable ? null : cloneRecord(snapshotJson(input.receipt)),
+        receipt: input.replayUnavailable ? null : cloneRecord(snapshotReceipt(input.receipt)),
         ...(input.replayUnavailable ? { replayUnavailable: true } : {}),
         createdAtMs: existing.createdAtMs,
         completedAtMs: now,
@@ -231,4 +237,5 @@ export function createMemoryStore(): MemoryWriteStore {
       return Promise.resolve({ updated: true });
     },
   };
+  return store;
 }

@@ -178,7 +178,7 @@ class ConformanceTests(unittest.TestCase):
         store.init()
         store.list_stuck()
         self.assertIn('CREATE TABLE IF NOT EXISTS "dotlet"."receipts"', queries[0])
-        self.assertIn('CREATE INDEX IF NOT EXISTS retention_receipts ON "dotlet"."receipts"', queries[-2])
+        self.assertIn('CREATE INDEX IF NOT EXISTS retention_receipts ON "dotlet"."receipts"', store.schema_sql)
         self.assertIn('FROM "dotlet"."receipts"', queries[-1])
         with self.assertRaises(WriteSafetyError) as error:
             PostgresStore(query, schema_name="public.injected")

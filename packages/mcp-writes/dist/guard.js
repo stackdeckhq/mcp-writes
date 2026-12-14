@@ -1,4 +1,4 @@
-import { canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateIdempotencyKey } from "./canonical.js";
+import { DEFAULT_JSON_BYTES, DEFAULT_JSON_NODES, canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateIdempotencyKey } from "./canonical.js";
 import { isPreEffectError, WriteSafetyError, isWriteSafetyError } from "./errors.js";
 import { DEFAULT_TTL_MS, deadline, duration, retention } from "./time.js";
 const DEFAULT_LEASE_MS = 30_000;
@@ -114,6 +114,11 @@ export function createWriteGuard(guardOptions) {
     const defaultLeaseMs = duration(guardOptions.defaultLeaseMs ?? DEFAULT_LEASE_MS, "defaultLeaseMs");
     const defaultTtlMs = guardOptions.defaultTtlMs ?? DEFAULT_TTL_MS;
     const defaultRetention = retention(defaultTtlMs, guardOptions.defaultSpentKeyRetentionMs);
+    const inputBytes = duration(guardOptions.maxInputBytes ?? DEFAULT_JSON_BYTES, "maxInputBytes");
+    const inputNodes = duration(guardOptions.maxInputNodes ?? DEFAULT_JSON_NODES, "maxInputNodes");
+    const receiptBytes = duration(guardOptions.maxReceiptBytes ?? DEFAULT_JSON_BYTES, "maxReceiptBytes");
+    const receiptNodes = duration(guardOptions.maxReceiptNodes ?? DEFAULT_JSON_NODES, "maxReceiptNodes");
+    const snapshotInput = (value) => snapshotJson(value, inputBytes, inputNodes);
     const { clock, store, onEvent } = guardOptions;
     const delays = [...(guardOptions.completionRetryDelaysMs ?? [0, 50, 150, 400, 1000])];
     if (!delays.length || delays.some(ms => !Number.isInteger(ms) || ms < 0 || ms > 2_147_483_647)) {
@@ -121,6 +126,7 @@ export function createWriteGuard(guardOptions) {
     }
     const generateId = guardOptions.generateId ?? defaultGenerateId;
     return {
+        snapshotInput,
         async execute(options) {
             const correlationId = options.correlationId ?? generateId("corr");
             const events = [];
@@ -157,8 +163,8 @@ export function createWriteGuard(guardOptions) {
         assertNonEmptyString(operation, "operation");
         assertNonEmptyString(scope, "scope");
         assertReceiptHooks(projectReceipt, resolveReceipt);
-        const input = snapshotJson(options.input);
-        const bindingContext = options.bindingContext === undefined ? undefined : snapshotJson(options.bindingContext);
+        const input = snapshotInput(options.input);
+        const bindingContext = options.bindingContext === undefined ? undefined : snapshotInput(options.bindingContext);
         if (options.dryRun !== undefined && typeof options.dryRun !== "boolean") {
             throw new WriteSafetyError("validation", "dryRun must be a boolean.", { details: { field: "dryRun" } });
         }
@@ -297,7 +303,7 @@ export function createWriteGuard(guardOptions) {
         try {
             receipt = snapshotJson(projectReceipt
                 ? await projectReceipt(result, input, handlerContext)
-                : { kind: "write_receipt", version: 1, value: result });
+                : { kind: "write_receipt", version: 1, value: result }, receiptBytes, receiptNodes);
         }
         catch (cause) {
             await completeWrite(store, { ...owned, receipt: null, replayUnavailable: true, ttlMs, spentKeyRetentionMs }, clock, delays);

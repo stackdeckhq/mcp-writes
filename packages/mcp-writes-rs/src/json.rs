@@ -155,7 +155,48 @@ fn write_float(value: f64, out: &mut String) {
     }
 }
 
-fn write_canonical(value: &JsonValue, out: &mut String, depth: usize) -> Result<(), WriteSafetyError> {
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    bytes: usize,
+    nodes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { bytes: 16 * 1024 * 1024, nodes: 1_000_000 }
+    }
+}
+
+impl Limits {
+    pub(crate) fn new(bytes: usize, nodes: usize) -> Result<Self, WriteSafetyError> {
+        if bytes == 0 || nodes == 0 {
+            return Err(WriteSafetyError::new(ErrorCode::Validation, "JSON limits must be positive."));
+        }
+        Ok(Self { bytes, nodes })
+    }
+
+    fn check(&self, size: usize) -> Result<(), WriteSafetyError> {
+        if size > self.bytes {
+            return Err(WriteSafetyError::new(ErrorCode::Validation, "JSON exceeds the byte limit."));
+        }
+        Ok(())
+    }
+
+    fn write(self, value: &JsonValue, out: &mut String) -> Result<(), WriteSafetyError> {
+        let mut budget = self;
+        budget.bytes = budget.bytes.saturating_add(out.len());
+        write_canonical(value, out, 0, &mut budget)
+    }
+
+    pub(crate) fn validate(self, value: &JsonValue) -> Result<(), WriteSafetyError> {
+        self.write(value, &mut String::new())
+    }
+}
+
+fn write_canonical(value: &JsonValue, out: &mut String, depth: usize, budget: &mut Limits) -> Result<(), WriteSafetyError> {
+    budget.nodes = budget.nodes.checked_sub(1)
+        .ok_or_else(|| WriteSafetyError::new(ErrorCode::Validation, "JSON exceeds the node limit."))?;
+    budget.check(out.len())?;
     if depth >= MAX_DEPTH && matches!(value, JsonValue::Array(_) | JsonValue::Object(_)) {
         return Err(WriteSafetyError::new(ErrorCode::Validation, "JSON nested too deeply."));
     }
@@ -178,14 +219,17 @@ fn write_canonical(value: &JsonValue, out: &mut String, depth: usize) -> Result<
             }
             write_float(*f, out);
         }
-        JsonValue::String(s) => write_escaped_string(s, out),
+        JsonValue::String(s) => {
+            budget.check(out.len().saturating_add(s.len()))?;
+            write_escaped_string(s, out);
+        }
         JsonValue::Array(items) => {
             out.push('[');
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
-                write_canonical(item, out, depth + 1)?;
+                write_canonical(item, out, depth + 1, budget)?;
             }
             out.push(']');
         }
@@ -195,20 +239,21 @@ fn write_canonical(value: &JsonValue, out: &mut String, depth: usize) -> Result<
                 if idx > 0 {
                     out.push(',');
                 }
+                budget.check(out.len().saturating_add(k.len()))?;
                 write_escaped_string(k, out);
                 out.push(':');
-                write_canonical(v, out, depth + 1)?;
+                write_canonical(v, out, depth + 1, budget)?;
             }
             out.push('}');
         }
     }
-    Ok(())
+    budget.check(out.len())
 }
 
 /// Serialize any `JsonValue` to deterministic canonical JSON matching SPEC.md section 3.
 pub fn canonical_json(value: &JsonValue) -> Result<String, WriteSafetyError> {
     let mut out = String::new();
-    write_canonical(value, &mut out, 0)?;
+    Limits::default().write(value, &mut out)?;
     Ok(out)
 }
 
@@ -229,14 +274,20 @@ pub fn canonical_binding_json_with_context(
     input: &JsonValue,
     binding_context: Option<&JsonValue>,
 ) -> Result<String, WriteSafetyError> {
+    binding_with_limits(operation, scope, input, binding_context, Limits::default())
+}
+
+pub(crate) fn binding_with_limits(
+    operation: &str, scope: &str, input: &JsonValue, binding_context: Option<&JsonValue>, limits: Limits,
+) -> Result<String, WriteSafetyError> {
     let mut out = String::from("{");
     if let Some(context) = binding_context {
         out.push_str("\"bindingContext\":");
-        write_canonical(context, &mut out, 0)?;
+        limits.write(context, &mut out)?;
         out.push(',');
     }
     out.push_str("\"input\":");
-    write_canonical(input, &mut out, 0)?;
+    limits.write(input, &mut out)?;
     out.push_str(",\"operation\":");
     write_escaped_string(operation, &mut out);
     out.push_str(",\"scope\":");

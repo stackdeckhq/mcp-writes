@@ -89,7 +89,7 @@ class LivePythonStores(unittest.TestCase):
                 for schema in schemas:
                     indexes = conn.execute("SELECT indexname FROM pg_indexes WHERE schemaname = %s ORDER BY indexname",
                                            (schema,)).fetchall()
-                    self.assertEqual(indexes, [("expiry_receipts",), ("receipts_pkey",), ("retention_receipts",)])
+                    self.assertEqual(indexes, [("expiry_receipts",), ("receipts_pkey",), ("retention_receipts",), ("stuck_receipts",)])
             finally:
                 for schema in schemas:
                     conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")

@@ -299,8 +299,16 @@ describe("operator listStuck and reconcile", () => {
     await store.init();
     await store.listStuck();
     assert.match(queries[0] ?? "", /CREATE TABLE IF NOT EXISTS "dotlet"\."receipts"/);
-    assert.match(queries[1] ?? "", /CREATE INDEX IF NOT EXISTS retention_receipts ON "dotlet"\."receipts"/);
-    assert.match(queries[2] ?? "", /FROM "dotlet"\."receipts"/);
+    assert.ok(queries.every(sql => !sql.trim().replace(/;$/, "").includes(";")));
+    assert.match(store.schemaSql, /CREATE INDEX IF NOT EXISTS retention_receipts ON "dotlet"\."receipts"/);
+    assert.match(queries.at(-1) ?? "", /FROM "dotlet"\."receipts"/);
+    const owned = { scope: "a", operation: "b", idempotencyKey: "c", claimToken: "d", leaseMs: 10 };
+    await store.extendLease(owned);
+    await assert.rejects(store.claim({ ...owned, inputHash: "e" }), { code: "store_error" });
+    for (const sql of queries.filter(q => q.includes("INSERT INTO") || q.includes("GREATEST(lease"))) {
+      assert.equal(sql.match(/clock_timestamp/g)?.length, 1);
+      assert.match(sql, /WITH observed AS MATERIALIZED/);
+    }
     assert.throws(() => createPostgresStore({ client, schemaName: "public.injected" }), { code: "validation" });
   });
 });

@@ -189,7 +189,7 @@ export function wrapMcpWriteTool<I, R, P = unknown, Receipt = DefaultWriteReceip
         if (isWriteSafetyError(cause)) throw cause;
         throw new WriteSafetyError("validation", "Invalid write input.", { cause });
       }
-      const input = snapshotJson(parsed);
+      const input = guard.snapshotInput ? guard.snapshotInput(parsed) : snapshotJson(parsed);
       return formatMcpWriteOutcome(await guard.execute<I, R, P, Receipt>({
         ...receiptHooks, operation, scope, correlationId, idempotencyKey: rawKey, dryRun: rawDryRun, intent: rawIntent, input,
         leaseMs: options.leaseMs, ttlMs: options.ttlMs, spentKeyRetentionMs: options.spentKeyRetentionMs,

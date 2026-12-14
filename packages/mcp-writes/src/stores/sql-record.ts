@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { compareCodePoints, snapshotJson } from "../canonical.ts";
+import { compareCodePoints, snapshotJson, snapshotReceipt } from "../canonical.ts";
 import { WriteSafetyError } from "../errors.ts";
 import { DEFAULT_TTL_MS, deadline, retention, timestamp } from "../time.ts";
 import type { ClaimResult, ReconcileCompleteInput, StoreKey, StuckWriteRecord } from "../types.ts";
@@ -166,13 +166,14 @@ export function sqlClaimRecord(row: Record<string, unknown>, nowMs: number): Cla
 }
 
 export function serializeReceipt(receipt: unknown, unavailable = false): string | null {
-  return unavailable ? null : JSON.stringify(snapshotJson(receipt));
+  return unavailable ? null : JSON.stringify(snapshotReceipt(receipt));
 }
 
 export function parseReceipt(json: string): unknown {
   try {
     const receipt: unknown = JSON.parse(json);
-    snapshotJson(receipt);
+    // Stored JSON has no shared references and may use a raised guard limit.
+    snapshotJson(receipt, Number.MAX_SAFE_INTEGER, json.length);
     return receipt;
   } catch (cause) {
     throw new WriteSafetyError("store_error", "Store returned an invalid receipt.", { cause });

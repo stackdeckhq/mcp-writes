@@ -20,6 +20,22 @@ fn unexpected(_: &JsonValue, _: &WriteContext<'_>) -> Result<JsonValue, WriteSaf
     panic!("handler must not run")
 }
 
+#[test]
+fn limits_preserve_terminal_bindings() {
+    let guard = WriteGuard::new(MemoryStore::with_max_entries(1).unwrap())
+        .with_input_limits(3, 2).unwrap().with_receipt_limits(100, 3).unwrap();
+    let wide = ExecuteRequest { input: JsonValue::String("é".into()), ..request() };
+    assert_eq!(guard.execute(wide, unexpected).unwrap_err().code, ErrorCode::Validation);
+    let many = ExecuteRequest { input: JsonValue::Array(vec![JsonValue::Int(1); 2]), ..request() };
+    let small = WriteGuard::new(MemoryStore::new()).with_input_limits(100, 2).unwrap();
+    assert_eq!(small.execute(many, unexpected).unwrap_err().code, ErrorCode::Validation);
+    let err = guard.execute(request(), |_, _| Ok::<_, WriteSafetyError>(JsonValue::Null)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::ReplayUnavailable);
+    let other = ExecuteRequest { idempotency_key: Some("other"), ..request() };
+    assert_eq!(guard.execute(other, unexpected).unwrap_err().code, ErrorCode::StoreError);
+    assert_eq!(guard.execute(request(), unexpected).unwrap_err().code, ErrorCode::ReplayUnavailable);
+}
+
 #[derive(Default)]
 struct TestStore {
     backing: MemoryStore,

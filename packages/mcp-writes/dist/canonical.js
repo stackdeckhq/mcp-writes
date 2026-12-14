@@ -28,7 +28,37 @@ export function compareCodePoints(left, right) {
 function invalidJson() {
     throw new WriteSafetyError("validation", "Write input must contain only plain JSON values.");
 }
-function copyJson(value, ancestors) {
+export const DEFAULT_JSON_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_JSON_NODES = 1_000_000;
+class Budget {
+    constructor(maxBytes = DEFAULT_JSON_BYTES, maxNodes = DEFAULT_JSON_NODES) {
+        this.bytes = maxBytes;
+        this.nodes = maxNodes;
+    }
+    bytes;
+    nodes;
+    charge(bytes, nodes = 0) {
+        this.bytes -= bytes;
+        this.nodes -= nodes;
+        if (this.bytes < 0 || this.nodes < 0) {
+            throw new WriteSafetyError("validation", "JSON exceeds the byte or node limit.");
+        }
+    }
+    scalar(value) {
+        if (typeof value === "string") {
+            this.charge(value.length + 2);
+            this.charge(textEncoder.encode(JSON.stringify(value)).length - value.length - 2);
+        }
+        else {
+            this.charge(JSON.stringify(value).length);
+        }
+    }
+}
+function copyJson(value, ancestors, budget = new Budget()) {
+    budget.charge(0, 1);
+    if (value === null || typeof value === "boolean" || typeof value === "string" || typeof value === "number") {
+        budget.scalar(value);
+    }
     if (value === null || typeof value === "boolean")
         return value;
     if (typeof value === "string")
@@ -42,22 +72,26 @@ function copyJson(value, ancestors) {
     try {
         const prototype = Object.getPrototypeOf(value);
         if (Array.isArray(value)) {
+            budget.charge(2 + Math.max(0, value.length - 1));
             if (prototype !== Array.prototype || Reflect.ownKeys(value).length !== value.length + 1) {
                 return invalidJson();
             }
             const items = [];
             for (let i = 0; i < value.length; i += 1) {
-                items.push(copyJson(dataProperty(value, String(i)), ancestors));
+                items.push(copyJson(dataProperty(value, String(i)), ancestors, budget));
             }
             return Object.freeze(items);
         }
         if (prototype !== Object.prototype && prototype !== null)
             return invalidJson();
         const entries = [];
+        budget.charge(2);
         for (const key of Reflect.ownKeys(value)) {
             if (typeof key !== "string" || LONE_SURROGATE.test(key))
                 return invalidJson();
-            entries.push([key, copyJson(dataProperty(value, key), ancestors)]);
+            budget.scalar(key);
+            budget.charge(entries.length ? 2 : 1); // colon and optional comma
+            entries.push([key, copyJson(dataProperty(value, key), ancestors, budget)]);
         }
         return Object.freeze(Object.fromEntries(entries));
     }
@@ -72,15 +106,29 @@ function dataProperty(value, key) {
     return descriptor.value;
 }
 /** Capture the same immutable plain JSON value for hashing and tool callbacks. */
-export function snapshotJson(value) {
-    if (typeof value === "object" && value !== null && snapshots.has(value))
+export function snapshotJson(value, maxBytes, maxNodes) {
+    const budget = new Budget(maxBytes, maxNodes);
+    const known = typeof value === "object" && value !== null ? snapshots.get(value) : undefined;
+    if (known) {
+        budget.charge(known.bytes, known.nodes);
         return value;
-    const copy = copyJson(value, new Set());
-    if (typeof copy === "object" && copy !== null)
-        snapshots.add(copy);
+    }
+    const copy = copyJson(value, new Set(), budget);
+    if (typeof copy === "object" && copy !== null) {
+        snapshots.set(copy, {
+            bytes: (maxBytes ?? DEFAULT_JSON_BYTES) - budget.bytes,
+            nodes: (maxNodes ?? DEFAULT_JSON_NODES) - budget.nodes,
+        });
+    }
     return copy;
 }
-const snapshots = new WeakSet();
+const snapshots = new WeakMap();
+// Guard receipts can have higher limits than the standalone JSON helpers.
+export function snapshotReceipt(value) {
+    if (typeof value === "object" && value !== null && snapshots.has(value))
+        return value;
+    return typeof value === "string" ? snapshotJson(value, Number.MAX_SAFE_INTEGER) : snapshotJson(value);
+}
 function serializeValue(value) {
     if (value === null || typeof value !== "object")
         return JSON.stringify(value);

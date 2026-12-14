@@ -146,6 +146,17 @@ test.skipIf(!PG_URL)("Postgres real SQL passes conformance, clock, ownership, re
   const store = createPostgresStore({ client: pool, tableName: table });
   try {
     await store.init();
+    await pool.query(`INSERT INTO ${table} (scope, operation, idempotency_key, status, input_hash, receipt_json, created_at_ms)
+      SELECT 'plan', 'write', n::text, 'succeeded', 'h', '{}'::jsonb, n FROM generate_series(1, 2000) n`);
+    await pool.query(`ANALYZE ${table}`);
+    const explain = createPostgresStore({ tableName: table, client: {
+      async query(sql, values) {
+        const plan = await pool.query("EXPLAIN " + sql, values);
+        assert.ok(JSON.stringify(plan.rows).includes("stuck_" + table), JSON.stringify(plan.rows));
+        return { rows: [] };
+      },
+    } });
+    await explain.listStuck();
     await checkServerClock(store);
     await checkRetention(store, (before) => store.purgeExpired(before));
     const report = await verifyWriteSafetyStore({ createStore: () => store });
@@ -300,7 +311,7 @@ test.skipIf(!PG_URL)("Postgres reconciles revisions and pages keys across separa
     for (const schema of schemas) {
       const indexes = await pool.query("SELECT indexname FROM pg_indexes WHERE schemaname = $1 ORDER BY indexname", [schema]);
       assert.deepEqual(indexes.rows.map((row: { indexname: string }) => row.indexname),
-        ["expiry_receipts", "receipts_pkey", "retention_receipts"]);
+        ["expiry_receipts", "receipts_pkey", "retention_receipts", "stuck_receipts"]);
     }
   } finally {
     try {

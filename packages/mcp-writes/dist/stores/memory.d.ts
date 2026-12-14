@@ -12,4 +12,6 @@ export interface MemoryWriteStore extends ReconcilableWriteStore {
  * In-memory atomic WriteStore for tests and single-process local MCP servers.
  * Not shared across processes or restarts.
  */
-export declare function createMemoryStore(): MemoryWriteStore;
+export declare function createMemoryStore(options?: {
+    maxEntries?: number;
+}): MemoryWriteStore;

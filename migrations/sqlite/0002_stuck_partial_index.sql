@@ -1,0 +1,1 @@
+CREATE INDEX IF NOT EXISTS mcp_write_receipts_stuck_idx ON mcp_write_receipts (created_at_ms, scope COLLATE BINARY, operation COLLATE BINARY, idempotency_key COLLATE BINARY) WHERE receipt_json IS NULL;

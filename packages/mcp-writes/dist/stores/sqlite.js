@@ -24,7 +24,9 @@ export function sqliteSchemaSql(tableName = DEFAULT_TABLE_NAME) {
   retain_until_ms INTEGER,
   PRIMARY KEY (scope, operation, idempotency_key)
 );
-CREATE INDEX IF NOT EXISTS ${tableName}_expires_at_idx ON ${tableName}(expires_at_ms);`;
+CREATE INDEX IF NOT EXISTS ${tableName}_expires_at_idx ON ${tableName}(expires_at_ms);
+CREATE INDEX IF NOT EXISTS ${tableName}_retain_until_idx ON ${tableName}(retain_until_ms);
+CREATE INDEX IF NOT EXISTS ${tableName}_stuck_idx ON ${tableName} (${STUCK_ORDER}) WHERE receipt_json IS NULL;`;
 }
 export const SQLITE_SCHEMA_SQL = sqliteSchemaSql();
 function keyParams(key) {
@@ -65,13 +67,14 @@ export function createSqliteStore(options) {
         schemaSql,
         init() {
             transaction(() => {
-                db.exec(schemaSql);
+                const split = schemaSql.indexOf(";") + 1;
+                db.exec(schemaSql.slice(0, split));
                 const column = db.prepare(`SELECT name FROM pragma_table_info('${table}') WHERE name = 'retain_until_ms'`).get();
                 if (!column)
                     db.exec(`ALTER TABLE ${table} ADD COLUMN retain_until_ms INTEGER`);
                 db.exec(`UPDATE ${table} SET retain_until_ms = MAX(expires_at_ms, completed_at_ms + ${DEFAULT_SPENT_KEY_RETENTION_MS})
-          WHERE status = 'succeeded' AND retain_until_ms IS NULL;
-          CREATE INDEX IF NOT EXISTS ${table}_retain_until_idx ON ${table}(retain_until_ms);`);
+          WHERE status = 'succeeded' AND retain_until_ms IS NULL`);
+                db.exec(schemaSql.slice(split));
             });
         },
         claim(input) {
@@ -135,7 +138,7 @@ export function createSqliteStore(options) {
             const limit = parseStuckLimit(options.limit);
             const after = parseStuckCursor(options.cursor);
             return Promise.resolve().then(() => transaction(() => {
-                const clauses = ["((status = 'in_progress' AND lease_expires_at_ms <= ?) OR (status = 'succeeded' AND receipt_json IS NULL))"];
+                const clauses = ["receipt_json IS NULL AND ((status = 'in_progress' AND lease_expires_at_ms <= ?) OR (status = 'succeeded' AND receipt_json IS NULL))"];
                 const params = [now];
                 if (options.scope !== undefined) {
                     clauses.push("scope = ?");
