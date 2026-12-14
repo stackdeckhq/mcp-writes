@@ -1,11 +1,10 @@
 # Changelog
 
-## Unreleased (v0.4.0)
+## 0.4.0 (2026-12-14)
 
 - Export TypeScript HTTP helpers for header extraction, replay responses, retry delays and correlated errors. See [browser and API retries](docs/clients.md).
 - Add Python sync and async store verifiers covering the seven TypeScript baseline checks.
 - Resolve Python MCP tool scope before checking payload limits. An unresolved tenant now returns 403 even for oversized input.
-
 - Add MySQL stores for TypeScript and Python with transaction client resolvers, lease recovery, operator reconciliation and retention cleanup. The mysql2 adapter uses the caller's driver.
 - Add a MySQL migration and matching TypeScript, Python and Rust schema constants. Runtime dependencies remain unchanged.
 
