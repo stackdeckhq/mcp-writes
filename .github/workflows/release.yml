@@ -173,9 +173,54 @@ jobs:
           packages-dir: ${{ runner.temp }}/mcp-writes-python/dist/
           attestations: true
 
+  publish-crates:
+    name: Publish Rust crate
+    needs: [release-checks, publish-pypi]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: crates
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check if version is already on crates.io
+        id: check
+        run: |
+          version="$(python3 -B -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('packages/mcp-writes-rs/Cargo.toml').read_text())['package']['version'])")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if curl -fsS -A "stackdeck-mcp-writes-release" "https://crates.io/api/v1/crates/stackdeck-mcp-writes/$version" > /dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "stackdeck-mcp-writes $version is already published on crates.io."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Dry-run crate package
+        if: steps.check.outputs.published != 'true'
+        run: cargo publish --manifest-path packages/mcp-writes-rs/Cargo.toml --dry-run --locked
+
+      - name: Authenticate with crates.io
+        id: auth
+        if: steps.check.outputs.published != 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish crate with trusted publishing
+        if: steps.check.outputs.published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --manifest-path packages/mcp-writes-rs/Cargo.toml --locked
+
   github-release:
     name: Create the GitHub release
-    needs: [publish-npm, publish-pypi]
+    needs: [publish-npm, publish-pypi, publish-crates]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
