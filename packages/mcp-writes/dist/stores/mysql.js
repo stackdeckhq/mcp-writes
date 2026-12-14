@@ -60,7 +60,7 @@ export const MYSQL_SCHEMA_SQL = mysqlSchemaSql();
 async function clock(client, now) {
     if (now !== undefined)
         return timestamp(now);
-    const { rows } = await client.query("SELECT CAST(FLOOR(UNIX_TIMESTAMP(NOW(3)) * 1000) AS SIGNED) AS now_ms", []);
+    const { rows } = await client.query("SELECT CAST(TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(3)) DIV 1000 AS SIGNED) AS now_ms", []);
     return sqlTimestamp(rows[0]?.["now_ms"]);
 }
 function keyOf(input) {

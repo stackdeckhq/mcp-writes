@@ -45,7 +45,7 @@ test("MySQL retries a concurrent deletion with one client and one time sample", 
   const { store, calls, resolutions } = mock([{ now_ms: "100" }], 0, 0, [], 0, 1);
   assert.equal((await store.claim({ ...claim, nowMs: undefined })).outcome, "claimed");
   assert.equal(resolutions(), 1);
-  assert.match(calls[0]?.sql ?? "", /NOW\(3\)/);
+  assert.match(calls[0]?.sql ?? "", /UTC_TIMESTAMP\(3\)/);
   assert.deepEqual(calls[1]?.params.slice(-2), [100, 110]);
   assert.match(calls[2]?.sql ?? "", /status = 'succeeded' AND receipt_json IS NOT NULL AND retain_until_ms <=/);
   assert.deepEqual(calls[2], calls[5]);

@@ -4,7 +4,7 @@
 
 | Version | Security fixes |
 | --- | --- |
-| Latest stable minor series (currently 0.3.x) | Yes |
+| Latest stable minor series (currently 0.4.x) | Yes |
 | Earlier minor series | No |
 
 This policy covers TypeScript, Python and Rust. Please also report problems in unreleased code.

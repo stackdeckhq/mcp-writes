@@ -714,14 +714,17 @@ def _mysql_count(query: MysqlQuery, sql: str, params: tuple[Any, ...]) -> int:
 def _mysql_now(query: MysqlQuery, now_ms: int | None) -> int:
     if now_ms is not None:
         return timestamp(now_ms)
-    rows = _mysql_rows(query, "SELECT CAST(FLOOR(UNIX_TIMESTAMP(NOW(3)) * 1000) AS SIGNED)", ())
+    rows = _mysql_rows(query, "SELECT CAST(TIMESTAMPDIFF(MICROSECOND, '1970-01-01', UTC_TIMESTAMP(3)) DIV 1000 AS SIGNED)", ())
     return _record_ms(rows[0][0])
 
 
 def _mysql_key(scope: str, operation: str, key: str) -> tuple[str, str, str]:
     # utf8mb4_bin pads comparisons with spaces. Reject aliases before INSERT IGNORE.
-    if any(len(s) > limit or s.endswith(" ") for s, limit in ((scope, 191), (operation, 191), (key, 200))):
-        raise WriteSafetyError("validation", "Invalid MySQL key length or trailing space.")
+    if any(
+        len(s) > limit or s.endswith(" ") or any(0xD800 <= ord(ch) <= 0xDFFF for ch in s)
+        for s, limit in ((scope, 191), (operation, 191), (key, 200))
+    ):
+        raise WriteSafetyError("validation", "Invalid MySQL key length, encoding or trailing space.")
     return scope, operation, key
 
 

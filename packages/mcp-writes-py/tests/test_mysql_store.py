@@ -31,7 +31,10 @@ class MysqlTests(unittest.TestCase):
         store = MysqlStore(client=resolver)
         self.assertEqual(store.claim(**CLAIM).outcome, "claimed")
         resolver.assert_called_once_with()
-        self.assertIn("NOW(3)", query.call_args_list[0].args[0])
+        self.assertIn("UTC_TIMESTAMP(3)", query.call_args_list[0].args[0])
+        with self.assertRaises(WriteSafetyError) as bad_surrogate:
+            store.claim(scope="ws_\ud800", operation="op", idempotency_key="k", input_hash="h", claim_token="t", lease_ms=1000)
+        self.assertEqual(bad_surrogate.exception.code, "validation")
         self.assertEqual(query.call_args_list[1].args[1][-2:], (100, 110))
         self.assertIn("receipt_json IS NOT NULL AND retain_until_ms <=", query.call_args.args[0])
         self.assertEqual(query.call_args_list[2], query.call_args_list[5])

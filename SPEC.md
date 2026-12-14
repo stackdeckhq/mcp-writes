@@ -79,7 +79,7 @@ A pending record holds its original input hash, creation time, current claim tok
 5. At or after the receipt deadline, the same input returns `expired` until the spent-key deadline. At the spent-key deadline, the store may treat the tuple as a new write. Pending claims and unavailable receipt markers keep their bindings until an operator reconciles them. A terminal marker returns `replay_unavailable`.
 6. Redis sets the expiry of a completed receipt to its spent-key retention. Redis deployments need persistence and a policy that prevents early key eviction. SQLite, PostgreSQL and MySQL expose `purgeExpired(beforeMs)` or `purge_expired(before_ms)` to delete rows with a receipt whose spent-key deadline is at or before the cutoff. SQLite and PostgreSQL include an `expires_at_ms` index.
 
-The default lease is 30 seconds. Durations must be positive safe integers in milliseconds. Timestamps and computed deadlines must be non-negative safe integers. PostgreSQL uses `clock_timestamp()`, MySQL uses `NOW(3)` and Redis uses `TIME` for ownership and expiry decisions. An explicit test clock overrides server time.
+The default lease is 30 seconds. Durations must be positive safe integers in milliseconds. Timestamps and computed deadlines must be non-negative safe integers. PostgreSQL uses `clock_timestamp()`, MySQL uses `UTC_TIMESTAMP(3)` and Redis uses `TIME` for ownership and expiry decisions. An explicit test clock overrides server time.
 
 ### Redis keys and records
 
