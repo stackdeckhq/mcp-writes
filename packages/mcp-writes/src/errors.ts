@@ -54,7 +54,12 @@ export interface WriteSafetyErrorPayload {
   };
 }
 
+const safetyBrand = Symbol.for("@stackdeck/mcp-writes/WriteSafetyError");
+const preEffectBrand = Symbol.for("@stackdeck/mcp-writes/PreEffectError");
+
 export class WriteSafetyError extends Error {
+  readonly [safetyBrand] = true;
+  correlationId?: string;
   readonly code: WriteSafetyErrorCode;
   readonly status: number;
   readonly httpStatus: number;
@@ -90,13 +95,18 @@ export class WriteSafetyError extends Error {
 }
 
 export function isWriteSafetyError(value: unknown): value is WriteSafetyError {
-  return value instanceof WriteSafetyError;
+  return typeof value === "object" && value !== null && safetyBrand in value && value[safetyBrand] === true;
 }
 
 /** The handler failed before attempting any external side effect. */
 export class PreEffectError extends WriteSafetyError {
-  constructor(message: string, options?: WriteSafetyErrorOptions) {
-    super("validation", message, options);
+  readonly [preEffectBrand] = true;
+  constructor(message: string, options?: WriteSafetyErrorOptions & { code?: WriteSafetyErrorCode }) {
+    super(options?.code ?? "validation", message, options);
     this.name = "PreEffectError";
   }
+}
+
+export function isPreEffectError(value: unknown): value is PreEffectError {
+  return isWriteSafetyError(value) && preEffectBrand in value && value[preEffectBrand] === true;
 }

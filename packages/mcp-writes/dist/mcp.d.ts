@@ -42,6 +42,11 @@ export type McpWriteArgs<I> = McpWriteEnvelope & {
 } & Record<string, unknown>;
 export type SafeMcpWriteToolOptions<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>, Extra = unknown> = ReceiptHooks<I, R, Receipt> & {
     name: string;
+    operation?: string;
+    scope?: string;
+    allowDefaultScope?: boolean;
+    resolveBindingContext?: (input: I, extra: Extra) => unknown;
+    onReplay?: (result: R, input: I, ctx: WriteContext, extra: Extra) => Promise<void> | void;
     title?: string | undefined;
     description?: string | undefined;
     annotations?: McpToolAnnotations | undefined;
@@ -82,7 +87,7 @@ type Envelope<S, B> = {
 type EnvelopeFor<Z extends ZodFactory> = Z extends Pick<typeof Zod4, "string" | "boolean"> ? Envelope<Zod4.ZodOptional<Zod4.ZodString>, Zod4.ZodOptional<Zod4.ZodBoolean>> : Envelope<Zod3.ZodOptional<Zod3.ZodString>, Zod3.ZodOptional<Zod3.ZodBoolean>>;
 export declare function writeEnvelope<Z extends ZodFactory>(z: Z): EnvelopeFor<Z>;
 export declare function withWriteEnvelope<Z extends ZodFactory, A extends Record<string, unknown>>(z: Z, shape: A): Omit<A, keyof McpWriteEnvelope> & EnvelopeFor<Z>;
-export declare function formatMcpWriteError(err: unknown, correlationId?: `${string}-${string}-${string}-${string}-${string}`): McpToolResult;
+export declare function formatMcpWriteError(err: unknown, correlationId?: string): McpToolResult;
 export declare function formatMcpWriteOutcome<R, P, Receipt>(outcome: WriteOutcome<R, P, Receipt>): McpToolResult;
 export declare function wrapMcpWriteTool<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>, Extra = unknown>(guard: WriteGuard, options: SafeMcpWriteToolOptions<I, R, P, Receipt, Extra>): McpToolCallback<Record<string, unknown>, Extra>;
 type SchemaPayload<S extends ToolSchema> = Omit<ShapeOutput<S extends {

@@ -3,9 +3,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { z } from "zod";
-import { createWriteGuard } from "../src/index.ts";
+import type * as Errors from "../src/errors.ts";
+import { PreEffectError as LocalPreEffectError, createWriteGuard, isWriteSafetyError, isPreEffectError } from "../src/index.ts";
 import { registerSafeWriteTool, withWriteEnvelope, wrapMcpWriteTool } from "../src/mcp.ts";
 import { createMemoryStore } from "../src/stores/memory.ts";
 
@@ -27,7 +28,7 @@ test("SDK 1.32.1 advertises the write envelope and dispatches preview, write, re
     },
   });
   registerSafeWriteTool(server, guard, {
-    name: "parsed",
+    name: "parsed", scope: "tenant",
     inputSchema: z.object(withWriteEnvelope(z, { cents: z.number().int() })),
     parseInput: (args) => ({ amount: z.number().parse(args["cents"]) * 2 }),
     handler: ({ amount }) => amount.toFixed(0),
@@ -68,14 +69,14 @@ test.each([null, undefined, "", "  "])("a configured scope resolver refuses %j b
   const memory = createMemoryStore();
   const guard = createWriteGuard({ store: memory });
   const options = {
-    name: "refund", parseInput: undefined,
+    name: "refund", allowDefaultScope: true, parseInput: () => { throw new Error("must not parse"); },
     handler: () => "saved",
   };
   const args = { cents: 50, idempotency_key: "same-key" };
-  await wrapMcpWriteTool(guard, options)(args, {});
+  await wrapMcpWriteTool(guard, { ...options, parseInput: undefined })(args, {});
   const result = await wrapMcpWriteTool(guard, { ...options, resolveScope: () => scope })(args, {});
   assert.equal(result.isError, true);
-  assert.match(result.content[0]?.text ?? "", /"code":"validation"/);
+  assert.match(result.content[0]?.text ?? "", /"code":"forbidden".*"status":403/);
   assert.equal(memory.size(), 1);
 });
 
@@ -84,7 +85,7 @@ test("MCP tells callers a write already completed when its replay receipt expire
   let writes = 0;
   const guard = createWriteGuard({ store: createMemoryStore(), clock: () => now });
   const call = wrapMcpWriteTool(guard, {
-    name: "refund",
+    name: "refund", scope: "tenant",
     parseInput: undefined,
     ttlMs: 5,
     handler: () => ++writes,
@@ -121,12 +122,14 @@ test("registration rejects missing or incomplete envelope schemas before serving
 test("wrapper treats __proto__ as data and keeps raw errors server-side", async () => {
   const guard = createWriteGuard({ store: createMemoryStore() });
   let caught: unknown;
+  let handlerId = "";
   let correlation = "";
   const error = new Error("private database details");
   const call = wrapMcpWriteTool(guard, {
-    name: "test",
+    name: "test", scope: "tenant",
     parseInput: undefined,
-    handler: (input: Record<string, unknown>) => {
+    handler: (input: Record<string, unknown>, ctx) => {
+      handlerId = ctx.correlationId;
       assert.equal(Object.getPrototypeOf(input), Object.prototype);
       assert.equal(Object.hasOwn(input, "__proto__"), true);
       assert.equal(input["admin"], undefined);
@@ -137,10 +140,70 @@ test("wrapper treats __proto__ as data and keeps raw errors server-side", async 
   const result = await call({ ["__proto__"]: { admin: true }, idempotency_key: "test" }, {});
   assert.ok(caught instanceof Error);
   assert.equal(caught.cause, error);
-  assert.ok(correlation);
+  assert.match(correlation, /^corr_/);
+  assert.equal(handlerId, correlation);
+  assert.ok(isWriteSafetyError(caught));
+  assert.equal(caught.correlationId, correlation);
   assert.deepEqual(result.structuredContent?.["error"], {
     code: "outcome_unknown", message: "The write may have executed. Reconcile its outcome before retrying.",
     status: 500, retryable: false, correlation_id: correlation, details: { reason: "handler_failed" },
   });
   assert.ok(!JSON.stringify(result).includes(error.message));
+});
+
+test("strict scope, supplied IDs and duplicate-copy pre-effect release", async () => {
+  const store = createMemoryStore();
+  const guard = createWriteGuard({ store });
+  const request = { operation: "op", input: {}, idempotencyKey: "key", correlationId: "trace", handler: () => true };
+  await assert.rejects(guard.execute(request), { code: "validation", correlationId: "trace" });
+  assert.equal((await createWriteGuard({ store, allowDefaultScope: true }).execute(request)).correlationId, "trace");
+  const duplicate = "../src/errors.ts?duplicate";
+  const { PreEffectError } = await import(duplicate) as typeof Errors;
+  const failure = new PreEffectError("blocked", { code: "forbidden" });
+  assert.notEqual(PreEffectError, LocalPreEffectError);
+  assert.ok(isWriteSafetyError(failure) && isPreEffectError(failure));
+  await assert.rejects(guard.execute({ ...request, scope: "tenant", handler: () => { throw failure; } }),
+    { code: "forbidden", correlationId: "trace" });
+  assert.equal((await guard.execute({ ...request, scope: "tenant" })).replay, false);
+});
+
+test("adapter binds server context, rechecks replays and maps parse errors", async () => {
+  const guard = createWriteGuard({ store: createMemoryStore() });
+  const args = { idempotency_key: "same" };
+  const seen: string[] = [];
+  const call = wrapMcpWriteTool(guard, {
+    name: "alias", operation: "op", scope: "tenant",
+    resolveBindingContext: (_, extra: string) => Promise.resolve(extra),
+    handler: (_, ctx) => ctx.operation,
+    onReplay: (value, _, ctx) => { seen.push(value, ctx.operation); },
+  });
+  assert.equal((await call(args, "a")).structuredContent?.["result"], "op");
+  await call(args, "a");
+  assert.deepEqual(seen, ["op", "op"]);
+  assert.match((await call(args, "b")).content[0]?.text ?? "", /"code":"conflict"/);
+  const missing = wrapMcpWriteTool(guard, { name: "alias", handler: () => true });
+  assert.match((await missing(args, {})).content[0]?.text ?? "", /"code":"validation"/);
+  const parse = wrapMcpWriteTool(guard, { name: "alias", scope: "tenant",
+    parseInput: () => { throw new Error("private"); }, handler: () => true });
+  assert.match((await parse(args, {})).content[0]?.text ?? "", /"code":"validation".*"status":400/);
+});
+
+test("registered malformed arguments reach diagnostics with the public ID", async () => {
+  const server = new McpServer({ name: "test", version: "1.0.0" });
+  const register = vi.spyOn(server, "registerTool");
+  const errors: unknown[] = [];
+  registerSafeWriteTool(server, createWriteGuard({ store: createMemoryStore() }), {
+    name: "alias", operation: "op", scope: "tenant", inputSchema: withWriteEnvelope(z, {}),
+    handler: () => assert.fail("invalid arguments reached handler"),
+    onError: (error, ctx) => { errors.push(error, ctx); },
+  });
+  const callback = register.mock.calls[0]?.[2];
+  assert.ok(callback);
+  const response = CallToolResultSchema.parse(await Reflect.apply(callback, server, [null, {}]));
+  const [error, context] = errors;
+  assert.ok(isWriteSafetyError(error));
+  assert.equal(error.status, 400);
+  assert.match(error.correlationId ?? "", /^corr_/);
+  assert.deepEqual(context, { correlationId: error.correlationId, operation: "op" });
+  assert.partialDeepStrictEqual(response.structuredContent, { error: { correlation_id: error.correlationId } });
 });

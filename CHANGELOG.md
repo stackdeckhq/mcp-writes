@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (v0.3.0)
+
+- **Breaking** Require explicit non-empty scopes across all three guards and both MCP adapters. Single-tenant users can opt into the default scope. Unresolved tenants now return 403.
+- Carry one correlation ID through each invocation, including guard errors, MCP diagnostics and public responses. Direct callers can supply their own ID.
+- Add MCP operation overrides, binding context resolvers and replay hooks. Python authorization and preview hooks can receive FastMCP Context. TypeScript resolves scope before parsing, reports parser failures as validation errors and sends malformed calls to the error hook.
+- Support custom pre-effect error codes in TypeScript and Python. TypeScript recognizes safety and pre-effect errors across duplicate package copies.
+
 ## 0.2.0 (2026-12-05)
 
 - Bind server-controlled JSON context to the canonical input hash in TypeScript, Python, and Rust. Omitted context keeps the original hash. Explicit JSON null is included, and changed context conflicts on a bound key.

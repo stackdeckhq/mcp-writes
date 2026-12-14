@@ -302,8 +302,10 @@ class WriteGuard:
         self, *, store: WriteStore | AsyncWriteStore, default_lease_ms: int = DEFAULT_LEASE_MS,
         default_ttl_ms: int = DEFAULT_TTL_MS, default_spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
         clock: Callable[[], int] | None = None, generate_id: Callable[[str], str] = _default_generate_id,
+        allow_default_scope: bool = False,
     ) -> None:
         self._store = store
+        self._allow_default_scope = allow_default_scope
         self._default_lease_ms = duration(default_lease_ms, "default_lease_ms")
         self._default_ttl_ms = default_ttl_ms
         self._default_retention_ms = retention(default_ttl_ms, default_spent_key_retention_ms)
@@ -311,35 +313,58 @@ class WriteGuard:
         self._generate_id = generate_id
 
     def execute(
-        self, *, operation: str, input_value: Any, handler: ToolHook, scope: str = DEFAULT_SCOPE,
+        self, *, operation: str, input_value: Any, handler: ToolHook, scope: str | None = None, correlation_id: str | None = None,
         idempotency_key: str | None = None, dry_run: bool = False, intent: str | None = None,
         lease_ms: int | None = None, ttl_ms: int | None = None, spent_key_retention_ms: int | None = None,
         preview: ToolHook | None = None, authorize: ToolHook | None = None, approval: ApprovalHook | None = None,
         project_receipt: ReceiptHook | None = None, resolve_receipt: ReceiptHook | None = None,
         binding_context: Any = _OMITTED, on_replay: ReplayHook | None = None,
     ) -> WriteOutcome:
-        return _drive_sync(self._flow(operation=operation, input_value=snapshot_json(input_value), handler=handler,
+        return _drive_sync(self._invoke(correlation_id, operation=operation, input_value=input_value, handler=handler,
             scope=scope, idempotency_key=idempotency_key, dry_run=dry_run, intent=intent, lease_ms=lease_ms,
             ttl_ms=ttl_ms, spent_key_retention_ms=spent_key_retention_ms, preview=preview, authorize=authorize,
             approval=approval, project_receipt=project_receipt, resolve_receipt=resolve_receipt,
-            binding_context=snapshot_binding_context(binding_context), on_replay=on_replay))
+            binding_context=binding_context, on_replay=on_replay))
 
     def execute_async(
-        self, *, operation: str, input_value: Any, handler: ToolHook, scope: str = DEFAULT_SCOPE,
+        self, *, operation: str, input_value: Any, handler: ToolHook, scope: str | None = None, correlation_id: str | None = None,
         idempotency_key: str | None = None, dry_run: bool = False, intent: str | None = None,
         lease_ms: int | None = None, ttl_ms: int | None = None, spent_key_retention_ms: int | None = None,
         preview: ToolHook | None = None, authorize: ToolHook | None = None, approval: ApprovalHook | None = None,
         project_receipt: ReceiptHook | None = None, resolve_receipt: ReceiptHook | None = None,
         binding_context: Any = _OMITTED, on_replay: ReplayHook | None = None,
     ) -> Coroutine[Any, Any, WriteOutcome]:
-        return _drive_async(self._flow(operation=operation, input_value=snapshot_json(input_value), handler=handler,
+        return _drive_async(self._invoke(correlation_id, operation=operation, input_value=input_value, handler=handler,
             scope=scope, idempotency_key=idempotency_key, dry_run=dry_run, intent=intent, lease_ms=lease_ms,
             ttl_ms=ttl_ms, spent_key_retention_ms=spent_key_retention_ms, preview=preview, authorize=authorize,
             approval=approval, project_receipt=project_receipt, resolve_receipt=resolve_receipt, async_mode=True,
-            binding_context=snapshot_binding_context(binding_context), on_replay=on_replay))
+            binding_context=binding_context, on_replay=on_replay))
+
+    def _invoke(self, correlation_id: str | None, *, input_value: Any, binding_context: Any,
+                scope: str | None, **options: Any) -> Generator[Any, Any, WriteOutcome]:
+        cid = self._generate_id("corr") if correlation_id is None else correlation_id
+        if scope is None and self._allow_default_scope is True:
+            scope = DEFAULT_SCOPE
+        # Snapshot now, even when the caller awaits execute_async later.
+        try:
+            flow = self._flow(correlation_id=cid, input_value=snapshot_json(input_value),
+                              binding_context=snapshot_binding_context(binding_context), scope=scope, **options)
+        except WriteSafetyError as error:
+            error.correlation_id = cid
+            raise
+
+        def correlated() -> Generator[Any, Any, WriteOutcome]:
+            try:
+                return (yield from flow)
+            except WriteSafetyError as error:
+                error.correlation_id = cid
+                raise
+
+        return correlated()
 
     def _flow(
-        self, *, operation: str, input_value: Any, handler: ToolHook, scope: str,
+        self, *, correlation_id: str,
+        operation: str, input_value: Any, handler: ToolHook, scope: str | None,
         idempotency_key: str | None, dry_run: bool, intent: str | None, lease_ms: int | None,
         ttl_ms: int | None, spent_key_retention_ms: int | None, preview: ToolHook | None,
         authorize: ToolHook | None, approval: ApprovalHook | None, project_receipt: ReceiptHook | None,
@@ -368,7 +393,7 @@ class WriteGuard:
         checked_time(now_override())
         key = None if dry_run and idempotency_key is None else validate_idempotency_key(idempotency_key)
         input_hash = hash_snapshot(operation, scope, input_value, binding_context)
-        context = WriteContext(operation=operation, scope=scope, correlation_id=self._generate_id("corr"),
+        context = WriteContext(operation=operation, scope=scope, correlation_id=correlation_id,
                                input_hash=input_hash, idempotency_key=key, intent=intent,
                                provider_key=None if key is None else _binding_key("mcpw_", scope, operation, key))
         outcome = {"ok": True, "correlation_id": context.correlation_id, "input_hash": input_hash}
@@ -588,10 +613,22 @@ def _require_sync(value: Any) -> Any:
     return value
 
 
+def _with_server_context(hook: Callable[..., Any] | None, context: Any) -> ToolHook | None:
+    if hook is None:
+        return None
+    try:
+        inspect.signature(hook).bind(None, None, context)
+    except (TypeError, ValueError):
+        return hook
+    return lambda data, write: hook(data, write, context)
+
+
 def safe_write_tool(
-    guard: WriteGuard, *, name: str, scope: str = DEFAULT_SCOPE,
+    guard: WriteGuard, *, name: str, scope: str | None = None, operation: str | None = None,
+    allow_default_scope: bool = False, on_replay: ReplayHook | None = None,
+    resolve_binding_context: Callable[[dict[str, Any], Any], Any] | None = None,
     resolve_scope: Callable[[dict[str, Any], Any], Any] | None = None,
-    preview: ToolHook | None = None, authorize: ToolHook | None = None, approval: ApprovalHook | None = None,
+    preview: Callable[..., Any] | None = None, authorize: Callable[..., Any] | None = None, approval: ApprovalHook | None = None,
     project_receipt: ReceiptHook | None = None, resolve_receipt: ReceiptHook | None = None,
     lease_ms: int | None = None, ttl_ms: int | None = None, spent_key_retention_ms: int | None = None,
     on_error: Callable[[Exception, str], Any] | None = None, async_tool: bool = False,
@@ -652,23 +689,39 @@ def safe_write_tool(
 
             return payload, context, handler
 
-        def flow(payload: dict[str, Any], resolved_scope: str, handler: ToolHook,
+        def flow(payload: dict[str, Any], ctx: Any, correlation: str, handler: ToolHook,
                  idempotency_key: str | None, dry_run: bool, intent: str | None, *, async_mode: bool = False) -> Generator[Any, Any, WriteOutcome]:
-            return guard._flow(operation=name, input_value=payload, handler=handler, scope=resolved_scope,
+            resolved = scope
+            if resolve_scope is not None:
+                resolved = yield resolve_scope(payload, ctx)
+                if not isinstance(resolved, str) or not resolved.strip():
+                    raise WriteSafetyError("forbidden", "Unable to resolve scope.", details={"field": "scope"})
+            elif resolved is None and allow_default_scope is True:
+                resolved = DEFAULT_SCOPE
+            if not isinstance(resolved, str) or not resolved.strip():
+                raise WriteSafetyError("validation", "A non-empty scope is required.", details={"field": "scope"})
+            binding = _OMITTED
+            if resolve_binding_context is not None:
+                binding = snapshot_binding_context((yield resolve_binding_context(payload, ctx)))
+            return (yield from guard._flow(operation=name if operation is None else operation,
+                input_value=payload, handler=handler, scope=resolved, correlation_id=correlation,
+                binding_context=binding, on_replay=on_replay,
                 idempotency_key=idempotency_key, dry_run=dry_run, intent=intent, lease_ms=lease_ms,
-                ttl_ms=ttl_ms, spent_key_retention_ms=spent_key_retention_ms, preview=preview, authorize=authorize,
+                ttl_ms=ttl_ms, spent_key_retention_ms=spent_key_retention_ms,
+                preview=_with_server_context(preview, ctx), authorize=_with_server_context(authorize, ctx),
                 approval=approval, project_receipt=project_receipt, resolve_receipt=resolve_receipt, async_mode=async_mode,
-                offload_handler=async_tool and not is_async)
+                offload_handler=async_tool and not is_async))
 
         @functools.wraps(fn)
         def sync_wrapper(*args: Any, idempotency_key: str | None = None, dry_run: bool = False,
                          intent: str | None = None, **kwargs: Any) -> dict[str, Any]:
+            correlation = _default_generate_id("corr")
             try:
                 payload, ctx, handler = prepare(args, kwargs)
-                resolved = scope if resolve_scope is None else _require_sync(resolve_scope(payload, ctx))
-                return _tool_result(_drive_sync(flow(payload, resolved, handler, idempotency_key, dry_run, intent)))
+                return _tool_result(_drive_sync(flow(payload, ctx, correlation, handler, idempotency_key, dry_run, intent)))
             except Exception as error:
-                correlation = _default_generate_id("corr")
+                if isinstance(error, WriteSafetyError):
+                    error.correlation_id = correlation
                 if on_error is not None:
                     try:
                         _require_sync(on_error(error, correlation))
@@ -679,14 +732,13 @@ def safe_write_tool(
         @functools.wraps(fn)
         async def async_wrapper(*args: Any, idempotency_key: str | None = None, dry_run: bool = False,
                                 intent: str | None = None, **kwargs: Any) -> dict[str, Any]:
+            correlation = _default_generate_id("corr")
             try:
                 payload, ctx, handler = prepare(args, kwargs)
-                resolved = scope if resolve_scope is None else resolve_scope(payload, ctx)
-                if inspect.isawaitable(resolved):
-                    resolved = await resolved
-                return _tool_result(await _drive_async(flow(payload, resolved, handler, idempotency_key, dry_run, intent, async_mode=True)))
+                return _tool_result(await _drive_async(flow(payload, ctx, correlation, handler, idempotency_key, dry_run, intent, async_mode=True)))
             except Exception as error:
-                correlation = _default_generate_id("corr")
+                if isinstance(error, WriteSafetyError):
+                    error.correlation_id = correlation
                 if on_error is not None:
                     try:
                         reported = on_error(error, correlation)

@@ -52,6 +52,7 @@ class WriteSafetyError(Exception):
         super().__init__(message)
         if code not in HTTP_STATUS_BY_CODE:
             raise ValueError(f"Unknown WriteSafetyError code: {code}")
+        self.correlation_id: str | None = None
         self.code = code
         self.message = message
         self.status = HTTP_STATUS_BY_CODE[code]
@@ -74,8 +75,8 @@ class WriteSafetyError(Exception):
 class PreEffectError(WriteSafetyError):
     """The handler failed before attempting any external side effect."""
 
-    def __init__(self, message: str) -> None:
-        super().__init__("validation", message)
+    def __init__(self, message: str, *, code: str = "validation") -> None:
+        super().__init__(code, message)
 
 
 class WriteToolError(Exception):

@@ -1,6 +1,6 @@
 export { canonicalBindingJson, canonicalHash, canonicalJson, compareCodePoints, validateIdempotencyKey, } from "./canonical.ts";
 export type { CanonicalBindingInput } from "./canonical.ts";
-export { WRITE_SAFETY_ERROR_CODES, PreEffectError, WriteSafetyError, isWriteSafetyError, } from "./errors.ts";
+export { WRITE_SAFETY_ERROR_CODES, PreEffectError, WriteSafetyError, isWriteSafetyError, isPreEffectError, } from "./errors.ts";
 export type { WriteSafetyErrorCode, WriteSafetyErrorOptions, WriteSafetyErrorPayload, } from "./errors.ts";
 export { createWriteGuard } from "./guard.ts";
 export { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS } from "./time.ts";

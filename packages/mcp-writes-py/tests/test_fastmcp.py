@@ -39,7 +39,7 @@ class OfficialMcpIntegration(unittest.IsolatedAsyncioTestCase):
         context = OfficialFastMCP("generic-context-test").get_context()
         guard = WriteGuard(store=MemoryStore())
 
-        @safe_write_tool(guard, name="refund")
+        @safe_write_tool(guard, name="refund", scope="tenant")
         def refund(cents: int, ctx: OfficialContext[int, str, dict]) -> int:
             self.assertIs(ctx, context)
             return cents
@@ -56,7 +56,7 @@ class OfficialMcpIntegration(unittest.IsolatedAsyncioTestCase):
                 claims.append(threading.get_ident())
                 return super().claim(**kwargs)
 
-        @safe_write_tool(WriteGuard(store=ThreadRecordingStore()), name="refund", async_tool=True)
+        @safe_write_tool(WriteGuard(store=ThreadRecordingStore()), name="refund", scope="tenant", async_tool=True)
         def refund(cents: int, write: WriteContext) -> int:
             writes.append(threading.get_ident())
             self.assertIs(write.extend_lease(), True)
@@ -81,12 +81,12 @@ class OfficialMcpIntegration(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(owned.close)
         owned.init()
 
-        @safe_write_tool(WriteGuard(store=supplied), name="direct")
+        @safe_write_tool(WriteGuard(store=supplied), name="direct", scope="tenant")
         def direct(cents: int) -> int:
             self.assertEqual(threading.get_ident(), loop_thread)
             return cents
 
-        @safe_write_tool(WriteGuard(store=owned), name="offloaded_sqlite", async_tool=True)
+        @safe_write_tool(WriteGuard(store=owned), name="offloaded_sqlite", scope="tenant", async_tool=True)
         def offloaded_sqlite(cents: int) -> int:
             return cents
 
@@ -155,7 +155,7 @@ class FastMcpIntegration(unittest.IsolatedAsyncioTestCase):
         server = FastMCP("sync-write-test")
         guard = WriteGuard(store=MemoryStore())
 
-        @safe_write_tool(guard, name="deny", authorize=lambda *_: False)
+        @safe_write_tool(guard, name="deny", scope="tenant", authorize=lambda *_: False)
         def deny(cents: int) -> int:
             self.fail("refused handler ran")
 

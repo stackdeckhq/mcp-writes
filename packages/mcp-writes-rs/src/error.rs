@@ -13,6 +13,23 @@ pub enum ErrorCode {
     StoreError,
 }
 
+// Callback errors can borrow application data, so they cannot be downcast via Any.
+// Scope construction to the synchronous callback and restore nested calls on unwind.
+thread_local! {
+    static CALLBACK_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_callback_id<T>(id: &str, callback: impl FnOnce() -> T) -> T {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALLBACK_ID.set(self.0.take());
+        }
+    }
+    let _restore = Restore(CALLBACK_ID.replace(Some(id.to_owned())));
+    callback()
+}
+
 impl ErrorCode {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -50,6 +67,7 @@ impl ErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteSafetyError {
     pub code: ErrorCode,
+    pub correlation_id: Option<String>,
     pub message: String,
     pub status: u16,
     pub retryable: bool,
@@ -69,6 +87,7 @@ impl WriteSafetyError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
+            correlation_id: CALLBACK_ID.with_borrow(Clone::clone),
             message: message.into(),
             status: code.http_status(),
             retryable: code.default_retryable(),

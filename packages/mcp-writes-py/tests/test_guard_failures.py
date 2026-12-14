@@ -14,7 +14,7 @@ FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 sys.path.insert(0, str(PACKAGE_ROOT / "src"))
 
 from stackdeck_mcp_writes import (
-    ApprovalHook, MemoryStore, PostgresStore, PreEffectError, RedisStore, SqliteStore, WriteGuard, WriteSafetyError, build_redis_store_key,
+    ApprovalHook, WriteContext, safe_write_tool, MemoryStore, PostgresStore, PreEffectError, RedisStore, SqliteStore, WriteGuard, WriteSafetyError, build_redis_store_key,
     canonical_json, validate_idempotency_key,
 )
 
@@ -23,6 +23,45 @@ REQUEST = dict(operation="refund!", scope="tenant:é 😀", idempotency_key="ref
 
 
 class GuardFailures(unittest.TestCase):
+    def test_strict_scope_and_invocation_ids(self):
+        guard = WriteGuard(store=MemoryStore())
+        args = dict(operation="op", input_value={}, handler=lambda _, ctx: ctx.scope, idempotency_key="key")
+        for execute in (guard.execute, lambda **kw: asyncio.run(guard.execute_async(**kw))):
+            with self.assertRaises(WriteSafetyError) as raised:
+                execute(**args, correlation_id="trace")
+            self.assertEqual(raised.exception.correlation_id, "trace")
+            self.assertEqual(execute(**args, scope="tenant", correlation_id="trace").correlation_id, "trace")
+        tool = safe_write_tool(guard, name="op")(lambda: True)
+        with self.assertRaisesRegex(Exception, "validation"):
+            tool(idempotency_key="key")
+        default = WriteGuard(store=MemoryStore(), allow_default_scope=True)
+        self.assertEqual(default.execute(**args).result, "default")
+
+    def test_adapter_correlation_replay_binding_and_pre_effect_release(self):
+        seen, errors, replays = [], [], []
+        revision = 1
+
+        @safe_write_tool(WriteGuard(store=MemoryStore()), name="alias", operation="actual", scope="tenant",
+                         resolve_binding_context=lambda data, ctx: revision,
+                         on_replay=lambda result, data, ctx: replays.append((result, ctx.operation)),
+                         on_error=lambda error, cid: errors.append((error.code, error.correlation_id, cid)))
+        def write(ctx: WriteContext):
+            seen.append(ctx.correlation_id)
+            if len(seen) == 1:
+                raise PreEffectError("blocked", code="forbidden")
+            return ctx.operation
+
+        with self.assertRaises(Exception) as raised:
+            write(idempotency_key="key")
+        self.assertEqual(errors, [("forbidden", seen[0], seen[0])])
+        self.assertEqual(json.loads(str(raised.exception))["error"]["correlation_id"], seen[0])
+        self.assertFalse(write(idempotency_key="key")["replay"])
+        self.assertTrue(write(idempotency_key="key")["replay"])
+        self.assertEqual(replays, [("actual", "actual")])
+        revision = 2
+        with self.assertRaisesRegex(Exception, "conflict"):
+            write(idempotency_key="key")
+
     def test_plain_json_and_fullmatch(self):
         for value in ({"x": "\ud800"}, {"\udfff": 0}, (1, 2), 10**400, float("inf")):
             with self.subTest(value=ascii(value)), self.assertRaisesRegex(WriteSafetyError, "JSON|integer|surrogate"):
@@ -328,6 +367,28 @@ class GuardFailures(unittest.TestCase):
 
 
 class AsyncGuardFailures(unittest.IsolatedAsyncioTestCase):
+    async def test_async_adapter_id_and_two_argument_hooks(self):
+        errors, seen = [], []
+
+        async def report(error, cid):
+            errors.append((error.correlation_id, cid))
+
+        async def binding(data, server):
+            return {"revision": 1}
+
+        @safe_write_tool(WriteGuard(store=MemoryStore()), name="write", allow_default_scope=True,
+                         authorize=lambda data, ctx: ctx.scope == "default", preview=lambda data, ctx: ctx.operation,
+                         resolve_binding_context=binding, on_error=report)
+        async def write(ctx: WriteContext):
+            seen.append(ctx.correlation_id)
+            raise RuntimeError("private")
+
+        self.assertEqual((await write(dry_run=True))["preview"], "write")
+        with self.assertRaisesRegex(Exception, "outcome_unknown") as raised:
+            await write(idempotency_key="key")
+        self.assertEqual(errors, [(seen[0], seen[0])])
+        self.assertEqual(json.loads(str(raised.exception))["error"]["correlation_id"], seen[0])
+
     async def test_cancellation_during_hanging_projection_marks_receipt_unavailable(self):
         entered, unresolved = asyncio.Event(), asyncio.Event()
         guard = WriteGuard(store=MemoryStore())

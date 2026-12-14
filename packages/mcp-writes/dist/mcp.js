@@ -1,6 +1,9 @@
 import { snapshotJson } from "./canonical.js";
 import { WriteSafetyError, isWriteSafetyError } from "./errors.js";
-import { EXPIRED_RECEIPT_MESSAGE, assertReceiptHooks } from "./guard.js";
+import { DEFAULT_SCOPE, defaultGenerateId, EXPIRED_RECEIPT_MESSAGE, assertReceiptHooks } from "./guard.js";
+function isArgumentObject(args) {
+    return typeof args === "object" && args !== null && !Array.isArray(args);
+}
 export const MCP_WRITE_ENVELOPE_PROPERTIES = {
     idempotency_key: {
         type: "string",
@@ -40,7 +43,7 @@ const PUBLIC_MESSAGES = {
     store_error: "The write store is unavailable. Retry with the same key and input when it recovers.",
 };
 const PUBLIC_DETAILS = new Set(["approval_id", "idempotency_key", "input_hash", "operation", "retry_after_ms", "field", "reason", "preview"]);
-export function formatMcpWriteError(err, correlationId = globalThis.crypto.randomUUID()) {
+export function formatMcpWriteError(err, correlationId = (isWriteSafetyError(err) && err.correlationId) || defaultGenerateId("corr")) {
     const typed = isWriteSafetyError(err);
     const details = typed && err.details
         ? Object.fromEntries(Object.entries(err.details).filter(([key]) => PUBLIC_DETAILS.has(key)))
@@ -63,11 +66,15 @@ export function formatMcpWriteOutcome(outcome) {
     return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
 }
 export function wrapMcpWriteTool(guard, options) {
-    const { name, resolveScope, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
+    const { operation = options.name, resolveScope, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
     assertReceiptHooks(projectReceipt, resolveReceipt);
     const receiptHooks = projectReceipt === undefined ? {} : { projectReceipt, resolveReceipt };
     return async (args, extra) => {
+        const correlationId = defaultGenerateId("corr");
         try {
+            if (!isArgumentObject(args)) {
+                throw new WriteSafetyError("validation", "MCP write arguments must be an object.");
+            }
             const rawDryRun = args["dry_run"];
             if (rawDryRun !== undefined && typeof rawDryRun !== "boolean") {
                 throw new WriteSafetyError("validation", "dry_run must be a boolean.", { details: { field: "dry_run" } });
@@ -80,27 +87,36 @@ export function wrapMcpWriteTool(guard, options) {
             if (rawIntent !== undefined && typeof rawIntent !== "string") {
                 throw new WriteSafetyError("validation", "intent must be a string.", { details: { field: "intent" } });
             }
-            const input = snapshotJson(parseInput ? parseInput(args) : stripEnvelopeFields(args));
-            let scope;
-            if (resolveScope) {
-                const resolved = await resolveScope(args, extra);
-                if (typeof resolved !== "string" || resolved.trim() === "") {
-                    throw new WriteSafetyError("validation", "The scope resolver must return a non-empty scope.", { details: { field: "scope" } });
-                }
-                scope = resolved;
+            const scope = resolveScope ? await resolveScope(args, extra)
+                : options.scope ?? (options.allowDefaultScope === true ? DEFAULT_SCOPE : undefined);
+            if (typeof scope !== "string" || scope.trim() === "") {
+                throw new WriteSafetyError(resolveScope ? "forbidden" : "validation", "A non-empty scope is required.", { details: { field: "scope" } });
             }
+            let parsed;
+            try {
+                parsed = parseInput ? parseInput(args) : stripEnvelopeFields(args);
+            }
+            catch (cause) {
+                if (isWriteSafetyError(cause))
+                    throw cause;
+                throw new WriteSafetyError("validation", "Invalid write input.", { cause });
+            }
+            const input = snapshotJson(parsed);
             return formatMcpWriteOutcome(await guard.execute({
-                ...receiptHooks, operation: name, scope, idempotencyKey: rawKey, dryRun: rawDryRun, intent: rawIntent, input,
+                ...receiptHooks, operation, scope, correlationId, idempotencyKey: rawKey, dryRun: rawDryRun, intent: rawIntent, input,
                 leaseMs: options.leaseMs, ttlMs: options.ttlMs, spentKeyRetentionMs: options.spentKeyRetentionMs,
+                bindingContext: await resolveBindingContext?.(input, extra),
+                onReplay: onReplay && ((result, data, ctx) => onReplay(result, data, ctx, extra)),
                 preview: options.preview, approval: options.approval,
                 authorize: authorize && ((data, ctx) => authorize(data, ctx, extra)),
                 handler: (data, ctx) => handler(data, ctx, extra),
             }));
         }
         catch (error) {
-            const correlationId = globalThis.crypto.randomUUID();
+            if (isWriteSafetyError(error))
+                error.correlationId = correlationId;
             try {
-                await onError?.(error, { correlationId, operation: name });
+                await onError?.(error, { correlationId, operation });
             }
             catch {
                 // A diagnostics hook cannot replace the public response.
@@ -133,10 +149,5 @@ export function registerSafeWriteTool(server, guard, options) {
         ...(options.description !== undefined ? { description: options.description } : {}),
         inputSchema,
         annotations: { ...options.annotations, readOnlyHint: false },
-    }, async (args, extra) => {
-        if (typeof args !== "object" || args === null || Array.isArray(args)) {
-            return formatMcpWriteError(new WriteSafetyError("validation", "MCP write arguments must be an object."));
-        }
-        return callback(args, extra);
-    });
+    }, (args, extra) => callback(args, extra));
 }

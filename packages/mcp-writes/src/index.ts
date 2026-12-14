@@ -11,6 +11,7 @@ export {
   PreEffectError,
   WriteSafetyError,
   isWriteSafetyError,
+  isPreEffectError,
 } from "./errors.ts";
 export type {
   WriteSafetyErrorCode,

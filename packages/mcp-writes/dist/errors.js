@@ -32,7 +32,11 @@ const DEFAULT_RETRYABLE_BY_CODE = {
     approval_required: false,
     store_error: true,
 };
+const safetyBrand = Symbol.for("@stackdeck/mcp-writes/WriteSafetyError");
+const preEffectBrand = Symbol.for("@stackdeck/mcp-writes/PreEffectError");
 export class WriteSafetyError extends Error {
+    [safetyBrand] = true;
+    correlationId;
     code;
     status;
     httpStatus;
@@ -61,12 +65,16 @@ export class WriteSafetyError extends Error {
     }
 }
 export function isWriteSafetyError(value) {
-    return value instanceof WriteSafetyError;
+    return typeof value === "object" && value !== null && safetyBrand in value && value[safetyBrand] === true;
 }
 /** The handler failed before attempting any external side effect. */
 export class PreEffectError extends WriteSafetyError {
+    [preEffectBrand] = true;
     constructor(message, options) {
-        super("validation", message, options);
+        super(options?.code ?? "validation", message, options);
         this.name = "PreEffectError";
     }
+}
+export function isPreEffectError(value) {
+    return isWriteSafetyError(value) && preEffectBrand in value && value[preEffectBrand] === true;
 }

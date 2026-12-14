@@ -163,6 +163,7 @@ export interface ApprovalHook {
     request(input: ApprovalRequestInput): Promise<ApprovalRequestOutcome> | ApprovalRequestOutcome;
 }
 export interface WriteGuardOptions {
+    allowDefaultScope?: boolean;
     store: WriteStore;
     /** Default lease duration for an in-flight write in milliseconds. Default: 30_000. */
     defaultLeaseMs?: number;
@@ -183,6 +184,7 @@ export type ReceiptHooks<I, R, Receipt> = {
 };
 export type ExecuteWriteOptions<I, R, P = unknown, Receipt = unknown> = ReceiptHooks<I, R, Receipt> & {
     operation: string;
+    correlationId?: string | undefined;
     scope?: string | undefined;
     idempotencyKey?: string | undefined;
     dryRun?: boolean | undefined;

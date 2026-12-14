@@ -1,5 +1,5 @@
 import { canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateIdempotencyKey } from "./canonical.ts";
-import { PreEffectError, WriteSafetyError, isWriteSafetyError } from "./errors.ts";
+import { isPreEffectError, WriteSafetyError, isWriteSafetyError } from "./errors.ts";
 import { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, deadline, duration, retention } from "./time.ts";
 import type {
   ApprovalCheckInput,
@@ -16,13 +16,13 @@ import type {
 } from "./types.ts";
 
 const DEFAULT_LEASE_MS = 30_000;
-const DEFAULT_SCOPE = "default";
+export const DEFAULT_SCOPE = "default";
 
 export const EXPIRED_RECEIPT_MESSAGE =
   "The write already completed and its replay receipt expired. " +
   "Check current state. Do not resend the write, even with a new idempotency key.";
 
-function defaultGenerateId(prefix: string): string {
+export function defaultGenerateId(prefix: string): string {
   return `${prefix}_${globalThis.crypto.randomUUID().replaceAll("-", "")}`;
 }
 
@@ -31,7 +31,7 @@ function defaultReceipt(value: unknown): value is DefaultWriteReceipt {
     value.kind === "write_receipt" && "version" in value && value.version === 1 && "value" in value;
 }
 
-function assertNonEmptyString(value: string, field: string): void {
+function assertNonEmptyString(value: unknown, field: string): asserts value is string {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new WriteSafetyError("validation", `${field} must be a non-empty string.`, { details: { field } });
   }
@@ -133,148 +133,159 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
     async execute<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>>(
       options: ExecuteWriteOptions<I, R, P, Receipt>,
     ): Promise<WriteOutcome<R, P, Receipt>> {
-      const { operation, intent, preview, handler, authorize, approval, projectReceipt, resolveReceipt, onReplay } = options;
-      const scope = options.scope ?? DEFAULT_SCOPE;
-      assertNonEmptyString(operation, "operation");
-      assertNonEmptyString(scope, "scope");
-      assertReceiptHooks(projectReceipt, resolveReceipt);
-      const input = snapshotJson(options.input);
-      const bindingContext = options.bindingContext === undefined ? undefined : snapshotJson(options.bindingContext);
-      if (options.dryRun !== undefined && typeof options.dryRun !== "boolean") {
-        throw new WriteSafetyError("validation", "dryRun must be a boolean.", { details: { field: "dryRun" } });
-      }
-      const dryRun = options.dryRun === true;
-      const idempotencyKey = dryRun && options.idempotencyKey === undefined
-        ? undefined
-        : validateIdempotencyKey(options.idempotencyKey);
-      const leaseMs = options.leaseMs ?? defaultLeaseMs;
-      const ttlMs = options.ttlMs ?? defaultTtlMs;
-      const spentKeyRetentionMs = retention(ttlMs, options.spentKeyRetentionMs ?? defaultRetention);
-      const checkTimes = (nowMs: number): void => {
-        deadline(nowMs, leaseMs, "leaseMs");
-        deadline(nowMs, spentKeyRetentionMs, "spentKeyRetentionMs");
-      };
-      checkTimes(clock?.() ?? Date.now());
-      const correlationId = generateId("corr");
-      const inputHash = await hashSnapshot({
-        operation,
-        scope,
-        input,
-        ...(bindingContext === undefined ? {} : { bindingContext }),
-      });
-      const providerKey = idempotencyKey === undefined
-        ? undefined
-        : `mcpw_${await hashCanonicalJson(canonicalJson([scope, operation, idempotencyKey]))}`;
-      const context: WriteContext = Object.freeze({
-        operation, scope, correlationId, inputHash,
-        ...(intent !== undefined ? { intent } : {}),
-        ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-        ...(providerKey !== undefined ? { providerKey } : {}),
-      });
-      if (authorize) {
-        const allowed: unknown = await authorize(input, context);
-        if (allowed !== true) throw new WriteSafetyError("forbidden", "This caller is not authorized to perform the write.");
-      }
-
-      if (dryRun) {
-        if (!preview) throw new WriteSafetyError("validation", `Write operation "${operation}" does not support dry_run.`);
-        return { ok: true, dryRun: true, replay: false, preview: await preview(input, context), correlationId, inputHash };
-      }
-
-      if (idempotencyKey === undefined || providerKey === undefined) {
-        throw new WriteSafetyError("validation", "This write requires an idempotency_key.");
-      }
-      const key = { scope, operation, idempotencyKey };
-      const owned = { ...key, claimToken: generateId("claim") };
-      const nowMs = clock?.();
-      const localNow = nowMs ?? Date.now();
-      checkTimes(localNow);
-      const claim = await runStoreCall("claim", () =>
-        store.claim({ ...owned, inputHash, nowMs, leaseMs }),
-      );
-      if (claim.outcome !== "claimed") {
-        if (claim.record.inputHash !== inputHash) {
-          throw new WriteSafetyError("conflict", "This idempotency_key was already used with different input.");
-        }
-        const observedNow = claim.nowMs ?? localNow;
-        if (claim.outcome === "in_progress") {
-          if (observedNow >= claim.record.leaseExpiresAtMs) throw outcomeUnknown("lease_expired");
-          throw new WriteSafetyError("in_progress", "A write with this idempotency_key is in progress. Retry later with the same key and input.", {
-            details: { retry_after_ms: claim.record.leaseExpiresAtMs - observedNow },
-          });
-        }
-        if (claim.record.replayUnavailable) throw replayUnavailable();
-        if (observedNow >= claim.record.expiresAtMs) {
-          throw new WriteSafetyError("expired", EXPIRED_RECEIPT_MESSAGE);
-        }
-        const receipt = claim.record.receipt as Receipt;
-        let result: R;
-        if (resolveReceipt) {
-          try {
-            result = await resolveReceipt(receipt, input, context);
-          } catch (cause) {
-            throw replayUnavailable(cause);
-          }
-        } else if (defaultReceipt(receipt)) {
-          result = receipt.value as R;
-        } else {
-          throw replayUnavailable();
-        }
-        await onReplay?.(result, input, context);
-        return { ok: true, dryRun: false, replay: true, result, receipt, correlationId, inputHash };
-      }
-      if (claim.tookOverExpiredLease) throw outcomeUnknown("lease_expired");
-
-      const releaseBeforeEffect = async (cause: unknown): Promise<never> => {
-        const released = await runStoreCall("release", () => store.release(owned));
-        if (!released.released) {
-          throw new WriteSafetyError("store_error", "Write claim could not be released before execution.", { cause });
-        }
-        throw cause;
-      };
-
-      const handlerContext: HandlerWriteContext = Object.freeze({
-        ...context, idempotencyKey, providerKey,
-        extendLease: (extension = leaseMs) => runStoreCall("extendLease", () =>
-          store.extendLease({ ...owned, nowMs: clock?.(), leaseMs: extension })),
-      });
-
+      const correlationId = options.correlationId ?? generateId("corr");
       try {
-        if (approval) {
-          const approvalKey = `mcpa_${await hashCanonicalJson(canonicalJson([scope, operation, idempotencyKey, inputHash]))}`;
-          const approvalInput = Object.freeze({
-            ...key, inputHash, input, approvalKey, ...(intent !== undefined ? { intent } : {}),
-          });
-          await requireApproval(approval, approvalInput, preview && (() => preview(input, context)), handlerContext.extendLease);
-          if (!await handlerContext.extendLease()) {
-            throw new WriteSafetyError("store_error", "Write lease was lost during approval.", { details: { reason: "lease_lost" } });
-          }
-        }
-        checkTimes(clock?.() ?? Date.now());
-      } catch (err) {
-        return releaseBeforeEffect(err);
+        return await run(options, correlationId);
+      } catch (error) {
+        if (isWriteSafetyError(error)) error.correlationId = correlationId;
+        throw error;
       }
-
-      let result: R;
-      try {
-        result = await handler(input, handlerContext);
-      } catch (err) {
-        if (err instanceof PreEffectError) return releaseBeforeEffect(err);
-        await completeWrite(store, { ...owned, receipt: null, replayUnavailable: true, ttlMs, spentKeyRetentionMs }, clock);
-        throw outcomeUnknown("handler_failed", err);
-      }
-
-      let receipt: Receipt;
-      try {
-        receipt = snapshotJson(projectReceipt
-          ? await projectReceipt(result, input, handlerContext)
-          : { kind: "write_receipt", version: 1, value: result } as Receipt);
-      } catch (cause) {
-        await completeWrite(store, { ...owned, receipt: null, replayUnavailable: true, ttlMs, spentKeyRetentionMs }, clock);
-        throw replayUnavailable(cause);
-      }
-      await completeWrite(store, { ...owned, receipt, ttlMs, spentKeyRetentionMs }, clock);
-      return { ok: true, dryRun: false, replay: false, result, receipt, correlationId, inputHash };
     },
   };
+
+  async function run<I, R, P, Receipt>(
+    options: ExecuteWriteOptions<I, R, P, Receipt>, correlationId: string,
+  ): Promise<WriteOutcome<R, P, Receipt>> {
+    const { operation, intent, preview, handler, authorize, approval, projectReceipt, resolveReceipt, onReplay } = options;
+    const scope = options.scope === undefined && guardOptions.allowDefaultScope === true ? DEFAULT_SCOPE : options.scope;
+    assertNonEmptyString(operation, "operation");
+    assertNonEmptyString(scope, "scope");
+    assertReceiptHooks(projectReceipt, resolveReceipt);
+    const input = snapshotJson(options.input);
+    const bindingContext = options.bindingContext === undefined ? undefined : snapshotJson(options.bindingContext);
+    if (options.dryRun !== undefined && typeof options.dryRun !== "boolean") {
+      throw new WriteSafetyError("validation", "dryRun must be a boolean.", { details: { field: "dryRun" } });
+    }
+    const dryRun = options.dryRun === true;
+    const idempotencyKey = dryRun && options.idempotencyKey === undefined
+      ? undefined
+      : validateIdempotencyKey(options.idempotencyKey);
+    const leaseMs = options.leaseMs ?? defaultLeaseMs;
+    const ttlMs = options.ttlMs ?? defaultTtlMs;
+    const spentKeyRetentionMs = retention(ttlMs, options.spentKeyRetentionMs ?? defaultRetention);
+    const checkTimes = (nowMs: number): void => {
+      deadline(nowMs, leaseMs, "leaseMs");
+      deadline(nowMs, spentKeyRetentionMs, "spentKeyRetentionMs");
+    };
+    checkTimes(clock?.() ?? Date.now());
+    const inputHash = await hashSnapshot({
+      operation,
+      scope,
+      input,
+      ...(bindingContext === undefined ? {} : { bindingContext }),
+    });
+    const providerKey = idempotencyKey === undefined
+      ? undefined
+      : `mcpw_${await hashCanonicalJson(canonicalJson([scope, operation, idempotencyKey]))}`;
+    const context: WriteContext = Object.freeze({
+      operation, scope, correlationId, inputHash,
+      ...(intent !== undefined ? { intent } : {}),
+      ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
+      ...(providerKey !== undefined ? { providerKey } : {}),
+    });
+    if (authorize) {
+      const allowed: unknown = await authorize(input, context);
+      if (allowed !== true) throw new WriteSafetyError("forbidden", "This caller is not authorized to perform the write.");
+    }
+
+    if (dryRun) {
+      if (!preview) throw new WriteSafetyError("validation", `Write operation "${operation}" does not support dry_run.`);
+      return { ok: true, dryRun: true, replay: false, preview: await preview(input, context), correlationId, inputHash };
+    }
+
+    if (idempotencyKey === undefined || providerKey === undefined) {
+      throw new WriteSafetyError("validation", "This write requires an idempotency_key.");
+    }
+    const key = { scope, operation, idempotencyKey };
+    const owned = { ...key, claimToken: generateId("claim") };
+    const nowMs = clock?.();
+    const localNow = nowMs ?? Date.now();
+    checkTimes(localNow);
+    const claim = await runStoreCall("claim", () =>
+      store.claim({ ...owned, inputHash, nowMs, leaseMs }),
+    );
+    if (claim.outcome !== "claimed") {
+      if (claim.record.inputHash !== inputHash) {
+        throw new WriteSafetyError("conflict", "This idempotency_key was already used with different input.");
+      }
+      const observedNow = claim.nowMs ?? localNow;
+      if (claim.outcome === "in_progress") {
+        if (observedNow >= claim.record.leaseExpiresAtMs) throw outcomeUnknown("lease_expired");
+        throw new WriteSafetyError("in_progress", "A write with this idempotency_key is in progress. Retry later with the same key and input.", {
+          details: { retry_after_ms: claim.record.leaseExpiresAtMs - observedNow },
+        });
+      }
+      if (claim.record.replayUnavailable) throw replayUnavailable();
+      if (observedNow >= claim.record.expiresAtMs) {
+        throw new WriteSafetyError("expired", EXPIRED_RECEIPT_MESSAGE);
+      }
+      const receipt = claim.record.receipt as Receipt;
+      let result: R;
+      if (resolveReceipt) {
+        try {
+          result = await resolveReceipt(receipt, input, context);
+        } catch (cause) {
+          throw replayUnavailable(cause);
+        }
+      } else if (defaultReceipt(receipt)) {
+        result = receipt.value as R;
+      } else {
+        throw replayUnavailable();
+      }
+      await onReplay?.(result, input, context);
+      return { ok: true, dryRun: false, replay: true, result, receipt, correlationId, inputHash };
+    }
+    if (claim.tookOverExpiredLease) throw outcomeUnknown("lease_expired");
+
+    const releaseBeforeEffect = async (cause: unknown): Promise<never> => {
+      const released = await runStoreCall("release", () => store.release(owned));
+      if (!released.released) {
+        throw new WriteSafetyError("store_error", "Write claim could not be released before execution.", { cause });
+      }
+      throw cause;
+    };
+
+    const handlerContext: HandlerWriteContext = Object.freeze({
+      ...context, idempotencyKey, providerKey,
+      extendLease: (extension = leaseMs) => runStoreCall("extendLease", () =>
+        store.extendLease({ ...owned, nowMs: clock?.(), leaseMs: extension })),
+    });
+
+    try {
+      if (approval) {
+        const approvalKey = `mcpa_${await hashCanonicalJson(canonicalJson([scope, operation, idempotencyKey, inputHash]))}`;
+        const approvalInput = Object.freeze({
+          ...key, inputHash, input, approvalKey, ...(intent !== undefined ? { intent } : {}),
+        });
+        await requireApproval(approval, approvalInput, preview && (() => preview(input, context)), handlerContext.extendLease);
+        if (!await handlerContext.extendLease()) {
+          throw new WriteSafetyError("store_error", "Write lease was lost during approval.", { details: { reason: "lease_lost" } });
+        }
+      }
+      checkTimes(clock?.() ?? Date.now());
+    } catch (err) {
+      return releaseBeforeEffect(err);
+    }
+
+    let result: R;
+    try {
+      result = await handler(input, handlerContext);
+    } catch (err) {
+      if (isPreEffectError(err)) return releaseBeforeEffect(err);
+      await completeWrite(store, { ...owned, receipt: null, replayUnavailable: true, ttlMs, spentKeyRetentionMs }, clock);
+      throw outcomeUnknown("handler_failed", err);
+    }
+
+    let receipt: Receipt;
+    try {
+      receipt = snapshotJson(projectReceipt
+        ? await projectReceipt(result, input, handlerContext)
+        : { kind: "write_receipt", version: 1, value: result } as Receipt);
+    } catch (cause) {
+      await completeWrite(store, { ...owned, receipt: null, replayUnavailable: true, ttlMs, spentKeyRetentionMs }, clock);
+      throw replayUnavailable(cause);
+    }
+    await completeWrite(store, { ...owned, receipt, ttlMs, spentKeyRetentionMs }, clock);
+    return { ok: true, dryRun: false, replay: false, result, receipt, correlationId, inputHash };
+  }
 }

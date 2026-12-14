@@ -130,6 +130,7 @@ pub enum WriteOutcome {
 pub struct ExecuteRequest<'a> {
     pub operation: &'a str,
     pub scope: Option<&'a str>,
+    pub correlation_id: Option<&'a str>,
     pub idempotency_key: Option<&'a str>,
     pub dry_run: bool,
     pub intent: Option<&'a str>,
@@ -145,14 +146,27 @@ pub struct ExecuteRequest<'a> {
 impl<'a> ExecuteRequest<'a> {
     pub fn new(operation: &'a str, input: JsonValue) -> Self {
         Self {
-            operation, input, scope: None, idempotency_key: None, dry_run: false, intent: None,
+            operation, input, scope: None, correlation_id: None, idempotency_key: None, dry_run: false, intent: None,
             binding_context: None,
             now_ms: None, lease_ms: None, ttl_ms: None, spent_key_retention_ms: None, authorize: None,
         }
     }
 }
 
+// Keep guard errors typed until the invocation ID is attached, before conversion to E.
+enum RunError<E> {
+    Safety(WriteSafetyError),
+    Callback(E),
+}
+
+impl<E> From<WriteSafetyError> for RunError<E> {
+    fn from(error: WriteSafetyError) -> Self {
+        Self::Safety(error)
+    }
+}
+
 pub struct WriteGuard<S: WriteStore> {
+    allow_default_scope: bool,
     store: S,
     default_lease_ms: i64,
     default_ttl_ms: i64,
@@ -161,8 +175,13 @@ pub struct WriteGuard<S: WriteStore> {
 
 impl<S: WriteStore> WriteGuard<S> {
     pub fn new(store: S) -> Self {
-        Self { store, default_lease_ms: DEFAULT_LEASE_MS, default_ttl_ms: DEFAULT_TTL_MS,
+        Self { store, allow_default_scope: false, default_lease_ms: DEFAULT_LEASE_MS, default_ttl_ms: DEFAULT_TTL_MS,
             default_retention_ms: DEFAULT_SPENT_KEY_RETENTION_MS }
+    }
+
+    pub fn with_allow_default_scope(mut self, allow: bool) -> Self {
+        self.allow_default_scope = allow;
+        self
     }
 
     pub fn with_defaults(store: S, lease_ms: i64, ttl_ms: i64) -> Result<Self, WriteSafetyError> {
@@ -172,7 +191,7 @@ impl<S: WriteStore> WriteGuard<S> {
     pub fn with_defaults_and_retention(
         store: S, lease_ms: i64, ttl_ms: i64, spent_key_retention_ms: i64,
     ) -> Result<Self, WriteSafetyError> {
-        Ok(Self { store, default_lease_ms: duration(lease_ms)?, default_ttl_ms: ttl_ms,
+        Ok(Self { store, allow_default_scope: false, default_lease_ms: duration(lease_ms)?, default_ttl_ms: ttl_ms,
             default_retention_ms: retention(ttl_ms, spent_key_retention_ms)? })
     }
 
@@ -222,7 +241,27 @@ impl<S: WriteStore> WriteGuard<S> {
         P: FnOnce(&JsonValue, &WriteContext<'_>) -> Result<JsonValue, E>,
         E: From<WriteSafetyError>,
     {
-        let scope = req.scope.unwrap_or(DEFAULT_SCOPE);
+        let correlation_id = match req.correlation_id {
+            Some(id) => id.to_owned(),
+            None => random_id("corr")?,
+        };
+        self.run_inner(req, preview, handler, &correlation_id).map_err(|error| match error {
+            RunError::Safety(mut error) => {
+                error.correlation_id = Some(correlation_id);
+                error.into()
+            }
+            RunError::Callback(error) => error,
+        })
+    }
+
+    fn run_inner<H, P, E>(
+        &self, req: ExecuteRequest<'_>, preview: Option<P>, handler: H, correlation_id: &str,
+    ) -> Result<WriteOutcome, RunError<E>>
+    where
+        H: FnOnce(&JsonValue, &WriteContext<'_>) -> Result<JsonValue, HandlerError<E>>,
+        P: FnOnce(&JsonValue, &WriteContext<'_>) -> Result<JsonValue, E>,
+    {
+        let scope = req.scope.unwrap_or(if self.allow_default_scope { DEFAULT_SCOPE } else { "" });
         if req.operation.trim().is_empty() || scope.trim().is_empty() {
             return Err(WriteSafetyError::new(ErrorCode::Validation, "Operation and scope must be non-empty.").into());
         }
@@ -234,7 +273,7 @@ impl<S: WriteStore> WriteGuard<S> {
         let lease_ms = req.lease_ms.unwrap_or(self.default_lease_ms);
         let ttl_ms = req.ttl_ms.unwrap_or(self.default_ttl_ms);
         let spent_key_retention_ms = retention(ttl_ms, req.spent_key_retention_ms.unwrap_or(self.default_retention_ms))?;
-        let correlation_id = random_id("corr")?;
+        let correlation_id = correlation_id.to_owned();
         let input_hash = canonical_hash_with_context(req.operation, scope, &req.input, req.binding_context.as_ref())?;
         let mut ctx = WriteContext {
             operation: req.operation.to_owned(), scope: scope.to_owned(), idempotency_key: id.map(str::to_owned),
@@ -250,7 +289,9 @@ impl<S: WriteStore> WriteGuard<S> {
 
         if req.dry_run {
             let preview = preview.ok_or_else(|| WriteSafetyError::new(ErrorCode::Validation, "This operation does not support dry_run."))?;
-            return Ok(WriteOutcome::DryRun { preview: preview(&req.input, &ctx)?, correlation_id, input_hash });
+            let preview = crate::error::with_callback_id(&correlation_id, || preview(&req.input, &ctx))
+                .map_err(RunError::Callback)?;
+            return Ok(WriteOutcome::DryRun { preview, correlation_id, input_hash });
         }
 
         let idempotency_key = validate_idempotency_key(id)?;
@@ -297,13 +338,13 @@ impl<S: WriteStore> WriteGuard<S> {
             owner, now_ms: clock_ms(req.now_ms)?, lease_ms: extension.unwrap_or(lease_ms),
         });
         ctx.heartbeat = Some(&heartbeat);
-        let result = match handler(&req.input, &ctx) {
+        let result = match crate::error::with_callback_id(&correlation_id, || handler(&req.input, &ctx)) {
             Ok(result) => Some(result),
             Err(HandlerError::BeforeEffect(error)) => {
                 if !self.store.release(owner)? {
                     return Err(WriteSafetyError::new(ErrorCode::StoreError, "Write claim could not be released before execution.").into());
                 }
-                return Err(error);
+                return Err(RunError::Callback(error));
             }
             Err(HandlerError::MayHaveRun(_)) => None,
         };

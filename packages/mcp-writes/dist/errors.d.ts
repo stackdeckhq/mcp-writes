@@ -16,7 +16,11 @@ export interface WriteSafetyErrorPayload {
         details?: Record<string, unknown>;
     };
 }
+declare const safetyBrand: unique symbol;
+declare const preEffectBrand: unique symbol;
 export declare class WriteSafetyError extends Error {
+    readonly [safetyBrand] = true;
+    correlationId?: string;
     readonly code: WriteSafetyErrorCode;
     readonly status: number;
     readonly httpStatus: number;
@@ -28,5 +32,10 @@ export declare class WriteSafetyError extends Error {
 export declare function isWriteSafetyError(value: unknown): value is WriteSafetyError;
 /** The handler failed before attempting any external side effect. */
 export declare class PreEffectError extends WriteSafetyError {
-    constructor(message: string, options?: WriteSafetyErrorOptions);
+    readonly [preEffectBrand] = true;
+    constructor(message: string, options?: WriteSafetyErrorOptions & {
+        code?: WriteSafetyErrorCode;
+    });
 }
+export declare function isPreEffectError(value: unknown): value is PreEffectError;
+export {};

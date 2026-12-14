@@ -409,11 +409,14 @@ class ConformanceTests(unittest.TestCase):
                 self.assertEqual(data, {"cents": 100})
                 return scope
 
-            wrapped = safe_write_tool(guard, name=module, resolve_scope=resolve)(tool)
+            wrapped = safe_write_tool(guard, name=module, resolve_scope=resolve, allow_default_scope=True,
+                                      authorize=lambda data, write, ctx: ctx is request,
+                                      preview=lambda data, write, ctx: ctx is request)(tool)
             for scope in (None, "", "  "):
-                with self.subTest(module=module, scope=scope), self.assertRaisesRegex(Exception, '"code": "validation"'):
+                with self.subTest(module=module, scope=scope), self.assertRaisesRegex(Exception, '"code": "forbidden".*"status": 403'):
                     wrapped(100, request, idempotency_key="key")
             scope = "workspace"
+            self.assertTrue(wrapped(100, request, dry_run=True)["preview"])
             self.assertFalse(wrapped(100, request, idempotency_key="key")["replay"])
         self.assertEqual(store.size(), 2)
 

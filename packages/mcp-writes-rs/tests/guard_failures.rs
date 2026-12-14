@@ -260,3 +260,21 @@ fn separate_processes_have_independent_claim_tokens() {
     };
     assert_ne!(token(), token());
 }
+
+#[test]
+fn explicit_scope_and_invocation_id() {
+    let guard = WriteGuard::new(MemoryStore::new());
+    let req = || ExecuteRequest { scope: None, correlation_id: Some("trace"), ..request() };
+    let err = guard.execute(req(), unexpected).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Validation);
+    assert_eq!(err.correlation_id.as_deref(), Some("trace"));
+    let guard = guard.with_allow_default_scope(true);
+    let err = guard.execute_with_pre_effect(req(), |_, ctx| {
+        assert_eq!(ctx.scope, "default");
+        assert_eq!(ctx.correlation_id, "trace");
+        Err(WriteSafetyError::new(ErrorCode::Forbidden, "blocked").before_effect())
+    }).unwrap_err();
+    assert_eq!(err.correlation_id.as_deref(), Some("trace"));
+    let result = guard.execute(req(), |_, _| Ok::<_, WriteSafetyError>(JsonValue::Null)).unwrap();
+    assert!(matches!(result, WriteOutcome::Committed { correlation_id, .. } if correlation_id == "trace"));
+}

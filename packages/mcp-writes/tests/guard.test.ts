@@ -248,6 +248,7 @@ describe("in-flight input mismatch and store errors", () => {
       () =>
         guard.execute({
           operation: "tasks.create",
+          scope: "tenant",
           idempotencyKey: "k-store-err",
           input: { title: "x" },
           handler: () => ({ ok: true }),
