@@ -11,7 +11,7 @@
 
 - **Breaking** Require explicit non-empty scopes across all three guards and both MCP adapters. Single-tenant users can opt into the default scope. Unresolved tenants now return 403.
 - Carry one correlation ID through each invocation, including guard errors, MCP diagnostics and public responses. Direct callers can supply their own ID.
-- Add MCP operation overrides, binding context resolvers and replay hooks. Python authorization and preview hooks can receive FastMCP Context. TypeScript resolves scope before parsing, reports parser failures as validation errors and sends malformed calls to the error hook.
+- Add MCP operation overrides, binding context resolvers and replay hooks. Python authorization and preview hooks receive FastMCP Context when they declare a required third positional parameter (defaulted third parameters and `*args` are preserved untouched). TypeScript resolves scope before parsing, reports parser failures as validation errors and sends malformed calls to the error hook.
 - Support custom pre-effect error codes in TypeScript and Python. TypeScript recognizes safety and pre-effect errors across duplicate package copies.
 
 ## 0.2.0 (2026-12-05)

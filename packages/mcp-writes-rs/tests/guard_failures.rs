@@ -319,4 +319,9 @@ fn explicit_scope_and_invocation_id() {
     assert_eq!(err.correlation_id.as_deref(), Some("trace"));
     let result = guard.execute(req(), |_, _| Ok::<_, WriteSafetyError>(JsonValue::Null)).unwrap();
     assert!(matches!(result, WriteOutcome::Committed { correlation_id, .. } if correlation_id == "trace"));
+    let long_cid = "x".repeat(201);
+    for bad in ["", "   ", long_cid.as_str()] {
+        let bad_req = ExecuteRequest { correlation_id: Some(bad), ..request() };
+        assert_eq!(guard.execute(bad_req, unexpected).unwrap_err().code, ErrorCode::Validation);
+    }
 }

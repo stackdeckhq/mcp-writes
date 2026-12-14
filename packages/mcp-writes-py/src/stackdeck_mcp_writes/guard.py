@@ -370,7 +370,16 @@ class WriteGuard:
 
     def _invoke(self, correlation_id: str | None, *, input_value: Any, binding_context: Any,
                 scope: str | None, **options: Any) -> Generator[Any, Any, WriteOutcome]:
-        cid = self._generate_id("corr") if correlation_id is None else correlation_id
+        if correlation_id is None:
+            cid = self._generate_id("corr")
+        elif isinstance(correlation_id, str) and correlation_id.strip() and len(correlation_id) <= 200:
+            cid = correlation_id
+        else:
+            raise WriteSafetyError(
+                "validation",
+                "correlation_id must be a non-empty string of at most 200 characters.",
+                details={"field": "correlation_id"},
+            )
         if scope is None and self._allow_default_scope is True:
             scope = DEFAULT_SCOPE
         # Snapshot now, even when the caller awaits execute_async later.
@@ -394,6 +403,7 @@ class WriteGuard:
         events: list[str] = []
         metadata: dict[str, str] = {}
         flow = self._run(events=events, metadata=metadata, **options)
+        closing = False
         try:
             result = yield from flow
             events.append("dry_run" if result.dry_run else "replay" if result.replay else "complete")
@@ -401,8 +411,11 @@ class WriteGuard:
         except WriteSafetyError as exc:
             events.append(exc.code)
             raise
+        except GeneratorExit:
+            closing = True
+            raise
         finally:
-            if self._on_event is not None and metadata:
+            if not closing and self._on_event is not None and metadata:
                 for kind in events:
                     try:
                         yield self._on_event(WriteGuardEvent(type=kind, **metadata))
@@ -672,7 +685,14 @@ def _with_server_context(hook: Callable[..., Any] | None, context: Any) -> ToolH
     if hook is None:
         return None
     try:
-        inspect.signature(hook).bind(None, None, context)
+        sig = inspect.signature(hook)
+        positional = [
+            param for param in sig.parameters.values()
+            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if len(positional) < 3 or positional[2].default is not inspect.Parameter.empty:
+            return hook
+        sig.bind(None, None, context)
     except (TypeError, ValueError):
         return hook
     return lambda data, write: hook(data, write, context)

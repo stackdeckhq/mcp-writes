@@ -811,3 +811,55 @@ class AsyncGuardFailures(unittest.IsolatedAsyncioTestCase):
             await guard.execute_async(**options)
         self.assertEqual(len(keys), 2)
         self.assertEqual(keys[0], keys[1])
+
+    def test_safe_write_tool_preserves_default_and_varargs_hook_parameters(self):
+        guard = WriteGuard(store=MemoryStore())
+        seen_defaults: list[object] = []
+        seen_varargs: list[int] = []
+
+        def auth_with_default(_data, _write, require_admin=True):
+            seen_defaults.append(require_admin)
+            return require_admin is True
+
+        def preview_with_varargs(*args):
+            seen_varargs.append(len(args))
+            return {"count": len(args)}
+
+        @safe_write_tool(guard, name="items.create", scope="ws_1", authorize=auth_with_default, preview=preview_with_varargs)
+        def create_item(name: str) -> dict[str, str]:
+            return {"name": name}
+
+        dry = create_item(name="a", idempotency_key="k1", dry_run=True)
+        self.assertEqual(dry["preview"], {"count": 2})
+        created = create_item(name="a", idempotency_key="k1")
+        self.assertEqual(created["result"], {"name": "a"})
+        self.assertEqual(seen_defaults, [True, True])
+        self.assertEqual(seen_varargs, [2])
+
+        captured_tenant = "ws_1"
+        @safe_write_tool(
+            guard, name="items.capture", scope="ws_1",
+            authorize=lambda _d, _w, tenant=captured_tenant: tenant == "ws_1",
+        )
+        def capture_item(name: str) -> dict[str, str]:
+            return {"name": name}
+
+        self.assertEqual(capture_item(name="b", idempotency_key="k2")["result"], {"name": "b"})
+
+    def test_sync_interrupt_with_on_event_does_not_raise_runtime_error(self):
+        events: list[str] = []
+
+        class InterruptOnComplete(MemoryStore):
+            def complete(self, **kwargs):
+                raise KeyboardInterrupt("ctrl-c")
+
+        guard = WriteGuard(store=InterruptOnComplete(), on_event=lambda e: events.append(e.type))
+        with self.assertRaises(KeyboardInterrupt):
+            guard.execute(**REQUEST, handler=lambda *_: "ok")
+
+    def test_invalid_correlation_id_rejected(self):
+        guard = WriteGuard(store=MemoryStore())
+        for bad in ("", "   ", "x" * 201, 123):
+            with self.assertRaises(WriteSafetyError) as failure:
+                guard.execute(**REQUEST, correlation_id=bad, handler=lambda *_: "ok")
+            self.assertEqual(failure.exception.code, "validation")

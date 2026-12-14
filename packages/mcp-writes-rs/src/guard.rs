@@ -264,7 +264,13 @@ impl<S: WriteStore> WriteGuard<S> {
         E: From<WriteSafetyError>,
     {
         let correlation_id = match req.correlation_id {
-            Some(id) => id.to_owned(),
+            Some(id) if !id.trim().is_empty() && id.len() <= 200 => id.to_owned(),
+            Some(_) => {
+                return Err(WriteSafetyError::new(
+                    ErrorCode::Validation,
+                    "correlation_id must be a non-empty string of at most 200 bytes.",
+                ).into());
+            }
             None => random_id("corr")?,
         };
         self.run_inner(req, preview, handler, &correlation_id).map_err(|error| match error {

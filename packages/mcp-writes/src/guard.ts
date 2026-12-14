@@ -153,7 +153,16 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
     async execute<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>>(
       options: ExecuteWriteOptions<I, R, P, Receipt>,
     ): Promise<WriteOutcome<R, P, Receipt>> {
-      const correlationId = options.correlationId ?? generateId("corr");
+      let correlationId: string;
+      if (options.correlationId === undefined) {
+        correlationId = generateId("corr");
+      } else if (typeof options.correlationId === "string" && options.correlationId.trim().length > 0 && options.correlationId.length <= 200) {
+        correlationId = options.correlationId;
+      } else {
+        throw new WriteSafetyError("validation", "correlationId must be a non-empty string of at most 200 characters.", {
+          details: { field: "correlationId" },
+        });
+      }
       const events: WriteGuardEvent[] = [];
       let metadata: Omit<WriteGuardEvent, "type"> | undefined;
       const record = (type: WriteGuardEvent["type"]) => {

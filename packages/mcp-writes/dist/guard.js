@@ -128,7 +128,18 @@ export function createWriteGuard(guardOptions) {
     return {
         snapshotInput,
         async execute(options) {
-            const correlationId = options.correlationId ?? generateId("corr");
+            let correlationId;
+            if (options.correlationId === undefined) {
+                correlationId = generateId("corr");
+            }
+            else if (typeof options.correlationId === "string" && options.correlationId.trim().length > 0 && options.correlationId.length <= 200) {
+                correlationId = options.correlationId;
+            }
+            else {
+                throw new WriteSafetyError("validation", "correlationId must be a non-empty string of at most 200 characters.", {
+                    details: { field: "correlationId" },
+                });
+            }
             const events = [];
             let metadata;
             const record = (type) => {

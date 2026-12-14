@@ -419,5 +419,11 @@ test("fractional, unsafe and overflowing timing is rejected before any callback"
       { code: "validation" },
     );
   }
+  for (const badCid of ["", "   ", "x".repeat(201), 123 as unknown as string]) {
+    await assert.rejects(
+      guard.execute({ ...options, correlationId: badCid, authorize: () => assert.fail("authorize must not run") }),
+      { code: "validation" },
+    );
+  }
   assert.equal(store.size(), 0);
 });
