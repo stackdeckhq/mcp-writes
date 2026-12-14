@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (v0.3.0)
+## 0.3.0 (2026-12-14)
 
 - Add versioned PostgreSQL and SQLite migrations, retention indexes and partial indexes for stuck writes. PostgreSQL initialization sends single statements and lease operations use one clock reading per statement.
 - Bound inputs and receipts by canonical UTF-8 size and node count in all three guards. Oversized receipts preserve the completed key. Memory stores now support optional capacity limits.

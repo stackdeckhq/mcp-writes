@@ -165,7 +165,7 @@ jobs:
           PYTHONPATH="$work/unpacked/src" python -B -m unittest discover -s "$work/unpacked/tests" -v
           python -B -m venv "$work/venv"
           "$work/venv/bin/python" -B -m pip install --no-index --no-deps "$work"/dist/*.whl
-          "$work/venv/bin/python" -I -B -c "from stackdeck_mcp_writes import MemoryStore, WriteGuard; g = WriteGuard(store=MemoryStore()); assert g.execute(operation='op', idempotency_key='k', input_value={'a': 1}, handler=lambda d, c: d).replay is False"
+          "$work/venv/bin/python" -I -B -c "from stackdeck_mcp_writes import MemoryStore, WriteGuard; g = WriteGuard(store=MemoryStore()); assert g.execute(operation='op', scope='ws', idempotency_key='k', input_value={'a': 1}, handler=lambda d, c: d).replay is False"
 
       - name: Publish with trusted publishing
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
