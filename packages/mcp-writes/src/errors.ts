@@ -43,10 +43,10 @@ export interface WriteSafetyErrorOptions {
   cause?: unknown;
 }
 
-export interface WriteSafetyErrorPayload {
+export interface WriteSafetyErrorPayload<Code extends WriteSafetyErrorCode | "handler_error" = WriteSafetyErrorCode | "handler_error"> {
   ok: false;
   error: {
-    code: WriteSafetyErrorCode;
+    code: Code;
     message: string;
     status: number;
     retryable: boolean;
@@ -81,7 +81,7 @@ export class WriteSafetyError extends Error {
     this.details = options.details;
   }
 
-  toPayload(): WriteSafetyErrorPayload {
+  toPayload(): WriteSafetyErrorPayload<WriteSafetyErrorCode> {
     return {
       ok: false,
       error: {

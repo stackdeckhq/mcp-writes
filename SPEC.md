@@ -48,7 +48,7 @@ The guard captures a plain JSON snapshot before any asynchronous step. Authorize
 
 An application may supply extra server-controlled context through `bindingContext` (TypeScript) or `binding_context` (Python and Rust) on a direct guard call. Add the field as `bindingContext` in the v1 envelope and canonicalize it using the same rules as the business input. Each value has its own 128-container depth limit. Omit the field when absent (including top-level `undefined` in TypeScript). Explicit JSON `null` is hashed; use `None` in Python or `Some(JsonValue::Null)` on a Rust request to include it. Nested `undefined` in TypeScript is invalid. Object key order has no effect.
 
-MCP tools use `name` as the operation unless an explicit `operation` is supplied. The TypeScript adapter resolves scope before parsing or snapshotting input. Untyped parser exceptions become `validation` (400). Typed exceptions keep their codes. The adapter calls `resolveBindingContext(input, extra)` or `resolve_binding_context(data, server_ctx)` with the business payload and server context. On replay it invokes `onReplay(result, input, writeContext, extra)` or `on_replay(result, data, write_ctx)` after receipt resolution. Python authorization and preview callbacks accept either `(data, write_ctx)` or `(data, write_ctx, server_ctx)` where `server_ctx` is injected only when the third positional parameter is required (no default value and not `*args`).
+MCP tools use `name` as the operation unless an explicit `operation` is supplied. Both MCP adapters resolve scope before snapshotting the business payload. An unresolved scope from a resolver returns `forbidden` (403) even when the payload exceeds the configured limits. TypeScript also resolves scope before parsing. Untyped parser exceptions become `validation` (400). Typed exceptions keep their codes. The adapter calls `resolveBindingContext(input, extra)` or `resolve_binding_context(data, server_ctx)` with the business payload and server context. On replay it invokes `onReplay(result, input, writeContext, extra)` or `on_replay(result, data, write_ctx)` after receipt resolution. Python authorization and preview callbacks accept either `(data, write_ctx)` or `(data, write_ctx, server_ctx)` where `server_ctx` is injected only when the third positional parameter is required (no default value and not `*args`).
 
 Binding context is outside the MCP argument envelope. The tuple and provider key still use `scope`, `operation`, and `idempotency_key`. A valid retry must supply the same context as the original write. Adding, removing, or changing the context while the same tuple is bound returns `conflict`.
 
@@ -139,6 +139,14 @@ MCP adapters signal write errors with the protocol's tool error flag. The error 
 | `outcome_unknown` | 500 | false | The write may have run. Reconcile with the provider or database before retrying. |
 
 An unexpected callback exception outside execution may reach the MCP caller as `handler_error` with a correlation ID and `retryable: false`. Data from exception messages stays server-side.
+
+### HTTP adapter
+
+The TypeScript `@stackdeck/mcp-writes/http` adapter reads `Idempotency-Key` case-insensitively. It trims values, treats empty values as absent and rejects distinct keys with `validation`. Commas separate repeated values, so use comma-free keys. The adapter passes the same correlation ID to the guard, error hook and `X-Correlation-Id` response header.
+
+Success returns 200 with the result or preview. Replays include `Idempotency-Replayed: true`. Typed errors use their public payload and status. For `in_progress`, round `retry_after_ms` up to whole seconds for `Retry-After`. Unexpected exceptions become non-retryable 500 `handler_error` responses without exception text. See [client retry guidance](docs/clients.md).
+
+TypeScript `verifyWriteSafetyStore` and Python `verify_write_safety_store` and `verify_write_safety_store_async` check replay, conflict, scope isolation, overlapping claims, expired ownership, pre-effect release and receipt expiry using a fresh store per check.
 
 ## 7. Operator reconciliation
 

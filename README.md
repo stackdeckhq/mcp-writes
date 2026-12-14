@@ -185,12 +185,13 @@ async def refund_payment(payment_intent_id: str, amount_cents: int, ctx: Context
 
 ## Guard any write route
 
-The guard is protocol-free. Only the MCP adapters (`@stackdeck/mcp-writes/mcp` and Python's `safe_write_tool`) are MCP-specific, so the same guard protects a plain HTTP route, a queue consumer, or a webhook. Read the key from an `Idempotency-Key` header, derive `scope` from the verified caller, and map `WriteSafetyError` to its HTTP status.
+The guard is protocol-free. Only the MCP adapters (`@stackdeck/mcp-writes/mcp` and Python's `safe_write_tool`) are MCP-specific, so the same guard protects a plain HTTP route, a queue consumer, or a webhook. Derive `scope` from the verified caller. See [browser and HTTP client retries](docs/clients.md) for key reuse and an Express route.
 
 ### TypeScript (Fetch API handler)
 
 ```ts
-import { createWriteGuard, isWriteSafetyError } from "@stackdeck/mcp-writes";
+import { createWriteGuard } from "@stackdeck/mcp-writes";
+import { executeHttpWrite } from "@stackdeck/mcp-writes/http";
 
 const guard = createWriteGuard({ store });
 
@@ -208,20 +209,15 @@ export async function POST(request: Request): Promise<Response> {
   const actor = await verifiedActor(request);
   const body = parseRefund(await request.json().catch(() => undefined));
   if (!body) return Response.json({ error: "invalid_body" }, { status: 400 });
-  try {
-    const outcome = await guard.execute({
-      operation: "invoices.refund",
-      scope: actor.workspaceId,
-      authorize: () => actor.canRefund,
-      idempotencyKey: request.headers.get("Idempotency-Key") ?? undefined,
-      input: { invoiceId: body.invoiceId, amountCents: body.amountCents },
-      handler: (input, ctx) => refundInvoice(input, { idempotencyKey: ctx.providerKey }),
-    });
-    return Response.json(outcome, { status: outcome.replay ? 200 : 201 });
-  } catch (error) {
-    if (isWriteSafetyError(error)) return Response.json(error.toPayload(), { status: error.status });
-    throw error;
-  }
+  const response = await executeHttpWrite(guard, {
+    request,
+    operation: "invoices.refund",
+    scope: actor.workspaceId,
+    authorize: () => actor.canRefund,
+    input: body,
+    handler: (input, ctx) => refundInvoice(input, { idempotencyKey: ctx.providerKey }),
+  });
+  return Response.json(response.body, { status: response.status, headers: response.headers });
 }
 ```
 
@@ -352,37 +348,15 @@ if (!report.passed) {
 }
 ```
 
-### Python: check replay and conflicts through the guard
+### Python store checks
 
-Python stores implement the `WriteStore` protocol (or `AsyncWriteStore`). The baseline checker is TypeScript-only for now. Until it ships for Python, run the guard against a fresh copy of your store and check the two behaviors that matter most. Each run uses a new key, so a store that keeps its data still passes on the next run.
+Run the same seven checks with a factory that creates a clean, initialized store each time. In an event loop, use `await verify_write_safety_store_async(create_store)`. Both helpers use the async guard, which runs synchronous store calls on worker threads. For SQLite, pass a path or `":memory:"` to the store. The factory owner handles cleanup.
 
 ```python
-import uuid
+from stackdeck_mcp_writes import MemoryStore, verify_write_safety_store
 
-from stackdeck_mcp_writes import WriteGuard, WriteSafetyError, WriteStore
-
-
-def check_store(store: WriteStore) -> None:
-    guard = WriteGuard(store=store)
-    key = f"check-{uuid.uuid4()}"
-
-    def save(text: str):
-        return guard.execute(
-            operation="notes.create",
-            scope="workspace_1",
-            authorize=lambda _data, _ctx: True,
-            idempotency_key=key,
-            input_value={"text": text},
-            handler=lambda data, _ctx: {"saved": data["text"]},
-        )
-
-    first, again = save("hello"), save("hello")
-    assert not first.replay and again.replay and again.result == first.result
-    try:
-        save("changed")
-        raise AssertionError("a changed body must not reuse the key")
-    except WriteSafetyError as error:
-        assert error.code == "conflict"
+report = verify_write_safety_store(MemoryStore)
+assert report.passed, report.checks
 ```
 
 ## Added in v0.2.0

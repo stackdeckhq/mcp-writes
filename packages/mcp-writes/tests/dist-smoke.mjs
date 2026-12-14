@@ -13,6 +13,7 @@ const read = (path, root = repoRoot) => readFileSync(new URL(path, root), "utf8"
 const manifest = JSON.parse(read("package.json", packageRoot));
 const required = {
   ".": "createWriteGuard",
+  "./http": "executeHttpWrite",
   "./mcp": "withWriteEnvelope",
   "./stores/memory": "createMemoryStore",
   "./stores/sqlite": "createSqliteStore",
@@ -73,6 +74,10 @@ import { z } from "zod";
 
 const server = new McpServer({ name: "consumer", version: "1.0.0" });
 const guard = createWriteGuard({ store: createMemoryStore() });
+void executeHttpWrite(guard, {
+  operation: "test", scope: "ws", headers: { "idempotency-key": "test" },
+  input: { amount: 1 }, handler: ({ amount }) => amount.toFixed(2),
+});
 registerSafeWriteTool(server, guard, {
   name: "test",
   inputSchema: withWriteEnvelope(z, { amount: z.number() }),

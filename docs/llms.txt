@@ -33,6 +33,7 @@ The TypeScript SQLite quick start requires Node 22.13+ for unflagged `node:sqlit
   - `@stackdeck/mcp-writes/stores/sqlite` (`createSqliteStore`, call `store.init()`)
   - `@stackdeck/mcp-writes/stores/postgres` (`createPostgresStore`, call `await store.init()`)
   - `@stackdeck/mcp-writes/stores/redis` (`createRedisStore`, `nodeRedisClient`, `ioRedisClient`)
+  - `@stackdeck/mcp-writes/http` (`executeHttpWrite`, `extractIdempotencyKey`, `writeSafetyErrorToHttp`, `writeSafetyErrorResponse`)
   - `@stackdeck/mcp-writes/testing` (`verifyWriteSafetyStore`)
 - Python (`stackdeck-mcp-writes`, import `stackdeck_mcp_writes`):
   - `WriteGuard(store=...)` (keyword-only), `guard.execute(..., input_value=...)`, `await guard.execute_async(..., input_value=...)`
@@ -54,6 +55,7 @@ The TypeScript SQLite quick start requires Node 22.13+ for unflagged `node:sqlit
 
 - [README](../README.md) has copy-paste quick starts, MCP server examples, and concurrency benchmark numbers.
 - [Specification](../SPEC.md) defines the wire contract, input hashing, store lifecycle, retention, and errors.
+- [Browser and HTTP client retries](clients.md) covers key reuse, retry delays and Express integration.
 - [Agent retry rules](agents.md) describe when to retry and when to reconcile.
 - [Adoption guide](SKILL.md) lists the steps, exact API signatures, and gotchas for wrapping a write tool.
 - [Examples](../examples) include runnable TypeScript and Python refund and database demos.

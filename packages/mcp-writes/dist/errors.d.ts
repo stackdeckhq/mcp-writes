@@ -6,10 +6,10 @@ export interface WriteSafetyErrorOptions {
     retryable?: boolean | undefined;
     cause?: unknown;
 }
-export interface WriteSafetyErrorPayload {
+export interface WriteSafetyErrorPayload<Code extends WriteSafetyErrorCode | "handler_error" = WriteSafetyErrorCode | "handler_error"> {
     ok: false;
     error: {
-        code: WriteSafetyErrorCode;
+        code: Code;
         message: string;
         status: number;
         retryable: boolean;
@@ -28,7 +28,7 @@ export declare class WriteSafetyError extends Error {
     readonly retryable: boolean;
     readonly details: Record<string, unknown> | undefined;
     constructor(code: WriteSafetyErrorCode, message: string, options?: WriteSafetyErrorOptions);
-    toPayload(): WriteSafetyErrorPayload;
+    toPayload(): WriteSafetyErrorPayload<WriteSafetyErrorCode>;
 }
 export declare function isWriteSafetyError(value: unknown): value is WriteSafetyError;
 /** The handler failed before attempting any external side effect. */

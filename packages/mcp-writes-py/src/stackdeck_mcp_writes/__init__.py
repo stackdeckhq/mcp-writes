@@ -39,6 +39,7 @@ from .stores import (
     postgres_schema_sql,
     sqlite_schema_sql,
 )
+from .testing import verify_write_safety_store, verify_write_safety_store_async
 from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS
 
 __all__ = [
@@ -92,4 +93,6 @@ __all__ = [
     "safe_write_tool",
     "sqlite_schema_sql",
     "validate_idempotency_key",
+    "verify_write_safety_store",
+    "verify_write_safety_store_async",
 ]
