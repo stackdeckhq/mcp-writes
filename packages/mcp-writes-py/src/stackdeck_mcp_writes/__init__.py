@@ -7,6 +7,13 @@ from .canonical import (
 from .errors import WRITE_SAFETY_ERROR_CODES, PreEffectError, WriteSafetyError, WriteToolError
 from .guard import ApprovalBinding, ApprovalHook, ApprovalRequest, ReplayHook, WriteContext, WriteGuard, WriteGuardEvent, WriteOutcome, safe_write_tool
 from .stores import (
+    MYSQL_SCHEMA_SQL,
+    MysqlClient,
+    MysqlClientResolver,
+    MysqlConnection,
+    MysqlQuery,
+    MysqlStore,
+    mysql_schema_sql,
     POSTGRES_SCHEMA_SQL,
     REDIS_CLAIM_LUA,
     REDIS_COMPLETE_LUA,
@@ -43,6 +50,13 @@ __all__ = [
     "MemoryStore",
     "DEFAULT_SPENT_KEY_RETENTION_MS",
     "DEFAULT_TTL_MS",
+    "MYSQL_SCHEMA_SQL",
+    "MysqlClient",
+    "MysqlClientResolver",
+    "MysqlConnection",
+    "MysqlQuery",
+    "MysqlStore",
+    "mysql_schema_sql",
     "POSTGRES_SCHEMA_SQL",
     "PostgresClient",
     "PostgresClientResolver",

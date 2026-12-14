@@ -49,6 +49,11 @@
       "import": "./dist/stores/sqlite.js",
       "default": "./dist/stores/sqlite.js"
     },
+    "./stores/mysql": {
+      "types": "./dist/stores/mysql.d.ts",
+      "import": "./dist/stores/mysql.js",
+      "default": "./dist/stores/mysql.js"
+    },
     "./stores/postgres": {
       "types": "./dist/stores/postgres.d.ts",
       "import": "./dist/stores/postgres.js",
@@ -94,6 +99,7 @@
   "devDependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
     "@types/pg": "8.23.1",
+    "mysql2": "3.26.6",
     "pg": "8.23.1",
     "redis": "6.4.0",
     "typescript": "5.9.3",

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased (v0.4.0)
+
+- Add MySQL stores for TypeScript and Python with transaction client resolvers, lease recovery, operator reconciliation and retention cleanup. The mysql2 adapter uses the caller's driver.
+- Add a MySQL migration and matching TypeScript, Python and Rust schema constants. Runtime dependencies remain unchanged.
+
 ## 0.3.0 (2026-12-14)
 
 - Add versioned PostgreSQL and SQLite migrations, retention indexes and partial indexes for stuck writes. PostgreSQL initialization sends single statements and lease operations use one clock reading per statement.

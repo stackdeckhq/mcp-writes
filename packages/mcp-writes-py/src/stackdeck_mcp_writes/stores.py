@@ -618,6 +618,227 @@ def _pg_query_adapter(source: PostgresClient, lock: LockType | None = None) -> P
     return run
 
 
+def _mysql_table(table_name: str, schema_name: str | None) -> str:
+    table = f"`{_validate_table_name(table_name)}`"
+    return table if schema_name is None else f"`{_validate_table_name(schema_name)}`.{table}"
+
+
+def mysql_schema_sql(table_name: str = DEFAULT_TABLE_NAME, schema_name: str | None = None) -> str:
+    table = _mysql_table(table_name, schema_name)
+    return f"""CREATE TABLE IF NOT EXISTS {table} (
+  scope VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  operation VARCHAR(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  idempotency_key VARCHAR(200) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  status VARCHAR(32) NOT NULL CHECK (status IN ('in_progress', 'succeeded')),
+  claim_token VARCHAR(128),
+  input_hash CHAR(64) NOT NULL,
+  receipt_json LONGTEXT,
+  created_at_ms BIGINT NOT NULL,
+  completed_at_ms BIGINT,
+  lease_expires_at_ms BIGINT,
+  expires_at_ms BIGINT,
+  retain_until_ms BIGINT,
+  PRIMARY KEY (scope, operation, idempotency_key),
+  INDEX `retention_{table_name[:54]}` (retain_until_ms),
+  INDEX `stuck_{table_name[:54]}` (status, created_at_ms, scope, operation, idempotency_key)
+) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4 COLLATE=utf8mb4_bin;
+"""
+
+
+MYSQL_SCHEMA_SQL = mysql_schema_sql()
+_MYSQL_ORDER = "created_at_ms, scope, operation, idempotency_key"
+_MYSQL_REVISION = """CONCAT('rev1:', SHA2(CONCAT(status, ':', created_at_ms, ':',
+    COALESCE(lease_expires_at_ms, ''), ':', COALESCE(completed_at_ms, ''), ':',
+    COALESCE(CONCAT(':', claim_token), '')), 256))"""
+_MYSQL_STUCK = _STUCK_WHERE.format(now="%s")
+_MYSQL_EXPIRED = "status = 'succeeded' AND receipt_json IS NOT NULL AND retain_until_ms <= %s"
+_MYSQL_FINISH = """status = 'succeeded', receipt_json = %s, completed_at_ms = %s,
+    expires_at_ms = %s, retain_until_ms = %s, lease_expires_at_ms = NULL"""
+
+
+class MysqlCursor(PostgresCursor, Protocol):
+    @property
+    def rowcount(self) -> int: ...
+
+    def close(self) -> None: ...
+
+
+class MysqlConnection(Protocol):
+    def cursor(self) -> MysqlCursor: ...
+
+
+MysqlQuery = Callable[[str, tuple[Any, ...]], Sequence[Sequence[Any]] | int]
+MysqlClient = MysqlConnection | MysqlQuery
+MysqlClientResolver = Callable[[], MysqlClient]
+
+
+def _mysql_query_adapter(source: MysqlClient, lock: LockType | None = None) -> MysqlQuery:
+    if callable(source):
+        return source
+
+    def autocommit() -> bool:
+        getter = getattr(source, "get_autocommit", None)
+        return (getter() if callable(getter) else getattr(source, "autocommit", None)) is True
+
+    if not callable(getattr(source, "cursor", None)) or (lock is not None and not autocommit()):
+        raise WriteSafetyError("validation", "Use an autocommit MySQL connection or a transaction resolver.")
+
+    def run(sql: str, params: tuple[Any, ...]) -> Sequence[Sequence[Any]] | int:
+        with lock if lock is not None else nullcontext():
+            if lock is not None and not autocommit():
+                raise WriteSafetyError("store_error", "MysqlStore connection must stay in autocommit mode.")
+            cursor = source.cursor()
+            try:
+                cursor.execute(sql, params)
+                return cursor.fetchall() if cursor.description is not None else cursor.rowcount
+            finally:
+                cursor.close()
+
+    return run
+
+
+def _mysql_rows(query: MysqlQuery, sql: str, params: tuple[Any, ...]) -> Sequence[Sequence[Any]]:
+    rows = query(sql, params)
+    if isinstance(rows, int):
+        raise WriteSafetyError("store_error", "MySQL query must return rows for SELECT.")
+    return rows
+
+
+def _mysql_count(query: MysqlQuery, sql: str, params: tuple[Any, ...]) -> int:
+    count = query(sql, params)
+    if type(count) is not int or count < 0:
+        raise WriteSafetyError("store_error", "MySQL query must return an affected row count for writes.")
+    return count
+
+
+def _mysql_now(query: MysqlQuery, now_ms: int | None) -> int:
+    if now_ms is not None:
+        return timestamp(now_ms)
+    rows = _mysql_rows(query, "SELECT CAST(FLOOR(UNIX_TIMESTAMP(NOW(3)) * 1000) AS SIGNED)", ())
+    return _record_ms(rows[0][0])
+
+
+def _mysql_key(scope: str, operation: str, key: str) -> tuple[str, str, str]:
+    # utf8mb4_bin pads comparisons with spaces. Reject aliases before INSERT IGNORE.
+    if any(len(s) > limit or s.endswith(" ") for s, limit in ((scope, 191), (operation, 191), (key, 200))):
+        raise WriteSafetyError("validation", "Invalid MySQL key length or trailing space.")
+    return scope, operation, key
+
+
+class MysqlStore:
+    """Queries return tuple rows for SELECT and an affected row count for writes."""
+
+    _key_where = "scope = %s AND operation = %s AND idempotency_key = %s"
+    _owned_where = _key_where + " AND status = 'in_progress' AND CAST(claim_token AS BINARY) = %s"
+
+    def __init__(self, query_fn: MysqlClient | None = None, table_name: str = DEFAULT_TABLE_NAME,
+                 *, client: MysqlConnection | MysqlClientResolver | None = None,
+                 schema_name: str | None = None) -> None:
+        if (query_fn is None) == (client is None):
+            raise WriteSafetyError("validation", "Provide one MySQL client or query callable.")
+        if callable(client):
+            self._resolve_query = lambda: _mysql_query_adapter(client())
+        else:
+            source = query_fn if client is None else client
+            assert source is not None
+            query = _mysql_query_adapter(source, threading.Lock())
+            self._resolve_query = lambda: query
+        self._table = _mysql_table(table_name, schema_name)
+        self.schema_sql = mysql_schema_sql(table_name, schema_name)
+
+    def init(self) -> None:
+        self._resolve_query()(self.schema_sql, ())
+
+    def claim(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+              claim_token: str, lease_ms: int, now_ms: int | None = None) -> ClaimResult:
+        key = _mysql_key(scope, operation, idempotency_key)
+        if not claim_token or not input_hash or len(claim_token) > 128 or len(input_hash) > 64 or input_hash.endswith(" "):
+            raise WriteSafetyError("validation", "Invalid MySQL claim token or input hash.")
+        query = self._resolve_query()
+        now = _mysql_now(query, now_ms)
+        fields = (claim_token, input_hash, now, deadline(now, lease_ms, "lease_ms"))
+        for _ in range(3):
+            if _mysql_count(query, f"""INSERT IGNORE INTO {self._table}
+                (scope, operation, idempotency_key, status, claim_token, input_hash, created_at_ms, lease_expires_at_ms)
+                VALUES (%s, %s, %s, 'in_progress', %s, %s, %s, %s)""", (*key, *fields)):
+                return ClaimResult("claimed")
+            if _mysql_count(query, f"""UPDATE {self._table} SET status = 'in_progress', claim_token = %s,
+                input_hash = %s, created_at_ms = %s, lease_expires_at_ms = %s, receipt_json = NULL,
+                completed_at_ms = NULL, expires_at_ms = NULL, retain_until_ms = NULL
+                WHERE {self._key_where} AND {_MYSQL_EXPIRED}""", (*fields, *key, now)):
+                return ClaimResult("claimed")
+            rows = _mysql_rows(query, f"""SELECT {_SQL_FIELDS.format(receipt='receipt_json')} FROM {self._table}
+                WHERE {self._key_where} FOR UPDATE""", key)
+            if not rows:
+                continue
+            existing = _decode_claim(rows[0], now)
+            if (existing.outcome == "existing" and existing.record and not existing.record.get("replayUnavailable")
+                    and existing.record["retainUntilMs"] <= now):
+                continue
+            return existing
+        raise WriteSafetyError("store_error", "MySQL claim contended repeatedly.")
+
+    def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                 receipt: Any, ttl_ms: int, now_ms: int | None = None,
+                 spent_key_retention_ms: int | None = None,
+                 replay_unavailable: bool = False) -> bool:
+        retain = retention(ttl_ms, spent_key_retention_ms)
+        owned = (*_mysql_key(scope, operation, idempotency_key), claim_token)
+        query = self._resolve_query()
+        now = _mysql_now(query, now_ms)
+        fields = (_receipt_json(receipt, replay_unavailable), now, now + ttl_ms,
+                  deadline(now, retain, "spent_key_retention_ms"))
+        if _mysql_count(query, f"UPDATE {self._table} SET {_MYSQL_FINISH} WHERE {self._owned_where}", (*fields, *owned)):
+            return True
+        return bool(_mysql_rows(query, f"""SELECT 1 FROM {self._table} WHERE {self._key_where}
+            AND status = 'succeeded' AND CAST(claim_token AS BINARY) = %s FOR UPDATE""", owned))
+
+    def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool:
+        owned = (*_mysql_key(scope, operation, idempotency_key), claim_token)
+        return bool(_mysql_count(self._resolve_query(), f"DELETE FROM {self._table} WHERE {self._owned_where}", owned))
+
+    def extend_lease(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
+                     lease_ms: int, now_ms: int | None = None) -> bool:
+        query = self._resolve_query()
+        now = _mysql_now(query, now_ms)
+        where = self._owned_where + " AND lease_expires_at_ms > %s"
+        params = (*_mysql_key(scope, operation, idempotency_key), claim_token, now)
+        changed = _mysql_count(query, f"""UPDATE {self._table}
+            SET lease_expires_at_ms = GREATEST(lease_expires_at_ms, %s) WHERE {where}""",
+            (deadline(now, lease_ms, "lease_ms"), *params))
+        # Some drivers return zero for an unchanged, already longer lease.
+        return bool(changed or _mysql_rows(query, f"SELECT 1 FROM {self._table} WHERE {where} FOR UPDATE", params))
+
+    def purge_expired(self, before_ms: int) -> int:
+        return _mysql_count(self._resolve_query(), f"DELETE FROM {self._table} WHERE {_MYSQL_EXPIRED}",
+                            (timestamp(before_ms, "before_ms"),))
+
+    def list_stuck(self, *, scope: str | None = None, operation: str | None = None,
+                   now_ms: int | None = None, limit: int = 100, cursor: str | None = None) -> list[StuckWriteRecord]:
+        limit = _stuck_limit(limit)
+        where, filters = _stuck_filters(_MYSQL_STUCK, scope, operation, "%s", _MYSQL_ORDER, _parse_stuck_cursor(cursor))
+        query = self._resolve_query()
+        rows = _mysql_rows(query, f"""SELECT {_STUCK_FIELDS} FROM {self._table}
+            WHERE {where} ORDER BY {_MYSQL_ORDER} LIMIT %s""", (_mysql_now(query, now_ms), *filters, limit))
+        return [_decode_stuck(row) for row in rows]
+
+    def reconcile(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
+                  action: ReconcileAction, revision: str = "", receipt: Any = _OMITTED, now_ms: int | None = None,
+                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int | None = None) -> bool:
+        _, retain = _validate_reconcile(action, revision, receipt, now_ms, ttl_ms, spent_key_retention_ms)
+        key = _mysql_key(scope, operation, idempotency_key)
+        query = self._resolve_query()
+        now = _mysql_now(query, now_ms)
+        where = (f"{self._key_where} AND CAST(input_hash AS BINARY) = %s AND {_MYSQL_STUCK}"
+                 f" AND {_MYSQL_REVISION} = %s")
+        params = (*key, input_hash, now, revision)
+        if action == "release":
+            return bool(_mysql_count(query, f"DELETE FROM {self._table} WHERE {where}", params))
+        fields = (_receipt_json(receipt, False), now, now + ttl_ms, deadline(now, retain, "spent_key_retention_ms"))
+        return bool(_mysql_count(query, f"UPDATE {self._table} SET {_MYSQL_FINISH}, claim_token = NULL WHERE {where}",
+                                 (*fields, *params)))
+
+
 class PostgresStore:
     """Accepts a static client or a resolver for a caller-owned request connection."""
 

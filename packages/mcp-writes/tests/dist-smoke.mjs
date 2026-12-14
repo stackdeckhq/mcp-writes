@@ -16,6 +16,7 @@ const required = {
   "./mcp": "withWriteEnvelope",
   "./stores/memory": "createMemoryStore",
   "./stores/sqlite": "createSqliteStore",
+  "./stores/mysql": "createMysqlStore",
   "./stores/postgres": "createPostgresStore",
   "./stores/redis": "createRedisStore",
   "./testing": "verifyWriteSafetyStore",
