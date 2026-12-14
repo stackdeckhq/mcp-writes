@@ -171,12 +171,21 @@ pub struct WriteGuard<S: WriteStore> {
     default_lease_ms: i64,
     default_ttl_ms: i64,
     default_retention_ms: i64,
+    completion_retry_delays_ms: Vec<u64>,
 }
 
 impl<S: WriteStore> WriteGuard<S> {
     pub fn new(store: S) -> Self {
         Self { store, allow_default_scope: false, default_lease_ms: DEFAULT_LEASE_MS, default_ttl_ms: DEFAULT_TTL_MS,
-            default_retention_ms: DEFAULT_SPENT_KEY_RETENTION_MS }
+            default_retention_ms: DEFAULT_SPENT_KEY_RETENTION_MS, completion_retry_delays_ms: vec![0, 50, 150, 400, 1000] }
+    }
+
+    pub fn with_completion_retry_delays_ms(mut self, delays: &[u64]) -> Result<Self, WriteSafetyError> {
+        if delays.is_empty() || delays.iter().any(|&ms| ms > i32::MAX as u64) {
+            return Err(WriteSafetyError::new(ErrorCode::Validation, "Provide at least one valid completion delay in milliseconds."));
+        }
+        self.completion_retry_delays_ms = delays.to_vec();
+        Ok(self)
     }
 
     pub fn with_allow_default_scope(mut self, allow: bool) -> Self {
@@ -185,14 +194,14 @@ impl<S: WriteStore> WriteGuard<S> {
     }
 
     pub fn with_defaults(store: S, lease_ms: i64, ttl_ms: i64) -> Result<Self, WriteSafetyError> {
-        Self::with_defaults_and_retention(store, lease_ms, ttl_ms, DEFAULT_SPENT_KEY_RETENTION_MS)
+        Self::with_defaults_and_retention(store, lease_ms, ttl_ms, DEFAULT_SPENT_KEY_RETENTION_MS.max(ttl_ms))
     }
 
     pub fn with_defaults_and_retention(
         store: S, lease_ms: i64, ttl_ms: i64, spent_key_retention_ms: i64,
     ) -> Result<Self, WriteSafetyError> {
-        Ok(Self { store, allow_default_scope: false, default_lease_ms: duration(lease_ms)?, default_ttl_ms: ttl_ms,
-            default_retention_ms: retention(ttl_ms, spent_key_retention_ms)? })
+        Ok(Self { default_lease_ms: duration(lease_ms)?, default_ttl_ms: ttl_ms,
+            default_retention_ms: retention(ttl_ms, spent_key_retention_ms)?, ..Self::new(store) })
     }
 
     pub fn execute<H, E>(&self, req: ExecuteRequest<'_>, handler: H) -> Result<WriteOutcome, E>
@@ -272,7 +281,7 @@ impl<S: WriteStore> WriteGuard<S> {
         };
         let lease_ms = req.lease_ms.unwrap_or(self.default_lease_ms);
         let ttl_ms = req.ttl_ms.unwrap_or(self.default_ttl_ms);
-        let spent_key_retention_ms = retention(ttl_ms, req.spent_key_retention_ms.unwrap_or(self.default_retention_ms))?;
+        let spent_key_retention_ms = retention(ttl_ms, req.spent_key_retention_ms.unwrap_or(self.default_retention_ms.max(ttl_ms)))?;
         let correlation_id = correlation_id.to_owned();
         let input_hash = canonical_hash_with_context(req.operation, scope, &req.input, req.binding_context.as_ref())?;
         let mut ctx = WriteContext {
@@ -350,17 +359,18 @@ impl<S: WriteStore> WriteGuard<S> {
         };
         let receipt = result.as_ref().map(|value| default_receipt(value.clone())).unwrap_or(JsonValue::Null);
         let unavailable = result.is_none() || canonical_json(&receipt).is_err();
-        let complete = CompleteRequest {
-            scope, operation: req.operation, idempotency_key, claim_token: &claim_token,
-            receipt: if unavailable { JsonValue::Null } else { receipt.clone() },
-            now_ms: clock_ms(req.now_ms).map_err(|_| outcome_unknown("completion_failed"))?,
-            ttl_ms, spent_key_retention_ms, replay_unavailable: unavailable,
-        };
-        for delay in [0, 5, 10] {
+        let failure = |reason| outcome_unknown(if result.is_none() { "handler_failed" } else { reason });
+        for &delay in &self.completion_retry_delays_ms {
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
             }
-            match self.store.complete(complete.clone()) {
+            let complete = CompleteRequest {
+                scope, operation: req.operation, idempotency_key, claim_token: &claim_token,
+                receipt: if unavailable { JsonValue::Null } else { receipt.clone() },
+                now_ms: clock_ms(req.now_ms).map_err(|_| failure("completion_failed"))?,
+                ttl_ms, spent_key_retention_ms, replay_unavailable: unavailable,
+            };
+            match self.store.complete(complete) {
                 Ok(true) => return match result {
                     None => Err(outcome_unknown("handler_failed").into()),
                     Some(result) if !unavailable => {
@@ -368,10 +378,10 @@ impl<S: WriteStore> WriteGuard<S> {
                     }
                     _ => Err(replay_unavailable().into()),
                 },
-                Ok(false) => return Err(outcome_unknown("lease_lost").into()),
+                Ok(false) => return Err(failure("lease_lost").into()),
                 Err(_) => {}
             }
         }
-        Err(outcome_unknown("completion_failed").into())
+        Err(failure("completion_failed").into())
     }
 }

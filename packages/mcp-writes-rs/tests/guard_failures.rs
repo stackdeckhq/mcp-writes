@@ -26,6 +26,7 @@ struct TestStore {
     fault: Option<&'static str>,
     completions: AtomicUsize,
     releases: AtomicUsize,
+    first_time: std::sync::OnceLock<i64>,
 }
 
 impl WriteStore for &TestStore {
@@ -47,6 +48,13 @@ impl WriteStore for &TestStore {
         match self.fault {
             Some("complete") => Err(WriteSafetyError::new(ErrorCode::StoreError, "offline")),
             Some("lease") => Ok(false),
+            Some("transient") => {
+                let first = self.first_time.get_or_init(|| req.now_ms);
+                if attempt < 3 || req.now_ms <= *first {
+                    return Err(WriteSafetyError::new(ErrorCode::StoreError, "offline"));
+                }
+                self.backing.complete(req)
+            }
             Some("lost-ack") if attempt == 0 => {
                 self.backing.complete(req)?;
                 Err(WriteSafetyError::new(ErrorCode::StoreError, "acknowledgment lost"))
@@ -69,13 +77,31 @@ impl WriteStore for &TestStore {
 }
 
 #[test]
+fn recovery_retries_with_fresh_time() {
+    let store = TestStore { fault: Some("transient"), ..TestStore::default() };
+    let guard = WriteGuard::new(&store);
+    let guard = guard.with_completion_retry_delays_ms(&[0, 2, 2, 2]).unwrap();
+    let req = ExecuteRequest { now_ms: None, ttl_ms: Some(800_000_000), ..request() };
+    guard.execute(req, |_, _| Ok::<_, WriteSafetyError>(JsonValue::Null)).unwrap();
+    assert_eq!(store.completions.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn recovery_marker_failure_retains_handler_reason() {
+    let store = TestStore { fault: Some("complete"), ..TestStore::default() };
+    let guard = WriteGuard::new(&store).with_completion_retry_delays_ms(&[0]).unwrap();
+    let err = guard.execute(request(), |_, _| Err(WriteSafetyError::new(ErrorCode::Forbidden, "private"))).unwrap_err();
+    assert_eq!(err.reason, Some("handler_failed"));
+}
+
+#[test]
 fn claim_and_complete_errors_leave_the_correct_outcome() {
     let failed_claim = TestStore { fault: Some("claim"), ..TestStore::default() };
     let err = WriteGuard::new(&failed_claim).execute(request(), unexpected).unwrap_err();
     assert_eq!(err.code, ErrorCode::StoreError);
     for (fault, reason, attempts) in [("complete", "completion_failed", 3), ("lease", "lease_lost", 1)] {
         let store = TestStore { fault: Some(fault), ..TestStore::default() };
-        let guard = WriteGuard::new(&store);
+        let guard = WriteGuard::new(&store).with_completion_retry_delays_ms(&[0, 1, 1]).unwrap();
         let err = guard.execute(request(), |_, _| Ok::<_, WriteSafetyError>(JsonValue::Null)).unwrap_err();
         assert_eq!((err.code, err.status, err.retryable, err.reason), (ErrorCode::OutcomeUnknown, 500, false, Some(reason)));
         assert_eq!(store.completions.load(Ordering::Relaxed), attempts);

@@ -178,8 +178,7 @@ async function runReconcileContract(store: ReconcilableWriteStore): Promise<void
     revision,
     receipt: { kind: "write_receipt", version: 1, value: { refundId: "re_verified" } },
     nowMs: 1_200,
-    ttlMs: 1_000,
-    spentKeyRetentionMs: 5_000,
+    ttlMs: 800_000_000,
   });
   assert.equal(completed.updated, true);
   assert.equal(

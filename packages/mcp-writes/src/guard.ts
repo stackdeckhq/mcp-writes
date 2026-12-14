@@ -1,6 +1,6 @@
 import { canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateIdempotencyKey } from "./canonical.ts";
 import { isPreEffectError, WriteSafetyError, isWriteSafetyError } from "./errors.ts";
-import { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, deadline, duration, retention } from "./time.ts";
+import { DEFAULT_TTL_MS, deadline, duration, retention } from "./time.ts";
 import type {
   ApprovalCheckInput,
   ApprovalHook,
@@ -10,6 +10,7 @@ import type {
   HandlerWriteContext,
   WriteContext,
   WriteGuard,
+  WriteGuardEvent,
   WriteGuardOptions,
   WriteOutcome,
   WriteStore,
@@ -52,10 +53,10 @@ async function runStoreCall<T>(action: string, fn: () => Promise<T>): Promise<T>
   }
 }
 
-async function completeWrite(store: WriteStore, input: CompleteInput, clock: WriteGuardOptions["clock"]): Promise<void> {
+async function completeWrite(store: WriteStore, input: CompleteInput, clock: WriteGuardOptions["clock"], delays: readonly number[]): Promise<void> {
   let cause: unknown;
   let leaseLost = false;
-  for (const delay of [0, 5, 10]) {
+  for (const delay of delays) {
     if (delay > 0) await new Promise<void>((accept) => setTimeout(accept, delay));
     try {
       if ((await store.complete({ ...input, nowMs: clock?.() })).updated) return;
@@ -90,13 +91,22 @@ function approvalDecision(value: unknown, requested: boolean): void {
   throw new WriteSafetyError("store_error", "Approval hook returned an invalid decision.");
 }
 
+async function approvalCall<T>(call: () => T | Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (cause) {
+    if (isWriteSafetyError(cause)) throw cause;
+    throw new WriteSafetyError("store_error", "Approval hook failed.", { cause });
+  }
+}
+
 async function requireApproval(
   approval: ApprovalHook,
   input: ApprovalCheckInput,
   preview: (() => unknown) | undefined,
   extendLease: () => Promise<boolean>,
 ): Promise<void> {
-  const decision = await approval.check(input);
+  const decision = await approvalCall(() => approval.check(input));
   approvalDecision(decision, false);
   if (decision.status === "approved") return;
   let previewResult: unknown;
@@ -105,7 +115,7 @@ async function requireApproval(
     throw new WriteSafetyError("store_error", "Write lease was lost before requesting approval.");
   }
   const requested = decision.status === "required"
-    ? await approval.request({ ...input, ...(previewResult !== undefined ? { preview: previewResult } : {}) })
+    ? await approvalCall(() => approval.request({ ...input, ...(previewResult !== undefined ? { preview: previewResult } : {}) }))
     : decision;
   if (decision.status === "required") approvalDecision(requested, true);
   const details = {
@@ -125,8 +135,12 @@ async function requireApproval(
 export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
   const defaultLeaseMs = duration(guardOptions.defaultLeaseMs ?? DEFAULT_LEASE_MS, "defaultLeaseMs");
   const defaultTtlMs = guardOptions.defaultTtlMs ?? DEFAULT_TTL_MS;
-  const defaultRetention = retention(defaultTtlMs, guardOptions.defaultSpentKeyRetentionMs ?? DEFAULT_SPENT_KEY_RETENTION_MS);
-  const { clock, store } = guardOptions;
+  const defaultRetention = retention(defaultTtlMs, guardOptions.defaultSpentKeyRetentionMs);
+  const { clock, store, onEvent } = guardOptions;
+  const delays = [...(guardOptions.completionRetryDelaysMs ?? [0, 50, 150, 400, 1000])];
+  if (!delays.length || delays.some(ms => !Number.isInteger(ms) || ms < 0 || ms > 2_147_483_647)) {
+    throw new WriteSafetyError("validation", "Provide at least one valid completion delay in milliseconds.");
+  }
   const generateId = guardOptions.generateId ?? defaultGenerateId;
 
   return {
@@ -134,17 +148,33 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
       options: ExecuteWriteOptions<I, R, P, Receipt>,
     ): Promise<WriteOutcome<R, P, Receipt>> {
       const correlationId = options.correlationId ?? generateId("corr");
+      const events: WriteGuardEvent[] = [];
+      let metadata: Omit<WriteGuardEvent, "type"> | undefined;
+      const record = (type: WriteGuardEvent["type"]) => {
+        if (onEvent && metadata) events.push({ ...metadata, type });
+      };
       try {
-        return await run(options, correlationId);
+        const result = await run(options, correlationId, (fields) => { metadata = fields; }, record);
+        record(result.dryRun ? "dry_run" : result.replay ? "replay" : "complete");
+        return result;
       } catch (error) {
-        if (isWriteSafetyError(error)) error.correlationId = correlationId;
+        if (isWriteSafetyError(error)) {
+          error.correlationId = correlationId;
+          record(error.code);
+        }
         throw error;
+      } finally {
+        for (const event of events) {
+          try { await onEvent?.(event); } catch { /* Observers cannot change the outcome. */ }
+        }
       }
     },
   };
 
   async function run<I, R, P, Receipt>(
     options: ExecuteWriteOptions<I, R, P, Receipt>, correlationId: string,
+    identify: (fields: Omit<WriteGuardEvent, "type">) => void,
+    record: (type: WriteGuardEvent["type"]) => void,
   ): Promise<WriteOutcome<R, P, Receipt>> {
     const { operation, intent, preview, handler, authorize, approval, projectReceipt, resolveReceipt, onReplay } = options;
     const scope = options.scope === undefined && guardOptions.allowDefaultScope === true ? DEFAULT_SCOPE : options.scope;
@@ -162,7 +192,7 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
       : validateIdempotencyKey(options.idempotencyKey);
     const leaseMs = options.leaseMs ?? defaultLeaseMs;
     const ttlMs = options.ttlMs ?? defaultTtlMs;
-    const spentKeyRetentionMs = retention(ttlMs, options.spentKeyRetentionMs ?? defaultRetention);
+    const spentKeyRetentionMs = retention(ttlMs, options.spentKeyRetentionMs ?? Math.max(ttlMs, defaultRetention));
     const checkTimes = (nowMs: number): void => {
       deadline(nowMs, leaseMs, "leaseMs");
       deadline(nowMs, spentKeyRetentionMs, "spentKeyRetentionMs");
@@ -183,6 +213,7 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
       ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
       ...(providerKey !== undefined ? { providerKey } : {}),
     });
+    identify({ operation, scope, correlationId, inputHash });
     if (authorize) {
       const allowed: unknown = await authorize(input, context);
       if (allowed !== true) throw new WriteSafetyError("forbidden", "This caller is not authorized to perform the write.");
@@ -237,11 +268,13 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
     }
     if (claim.tookOverExpiredLease) throw outcomeUnknown("lease_expired");
 
+    record("claim");
     const releaseBeforeEffect = async (cause: unknown): Promise<never> => {
       const released = await runStoreCall("release", () => store.release(owned));
       if (!released.released) {
         throw new WriteSafetyError("store_error", "Write claim could not be released before execution.", { cause });
       }
+      record("release");
       throw cause;
     };
 
@@ -272,7 +305,13 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
       result = await handler(input, handlerContext);
     } catch (err) {
       if (isPreEffectError(err)) return releaseBeforeEffect(err);
-      await completeWrite(store, { ...owned, receipt: null, replayUnavailable: true, ttlMs, spentKeyRetentionMs }, clock);
+      try {
+        await completeWrite(store, { ...owned, receipt: null, replayUnavailable: true, ttlMs, spentKeyRetentionMs }, clock, delays);
+      } catch (markerError) {
+        const error = outcomeUnknown("handler_failed", err);
+        Object.defineProperty(error, "storeError", { value: markerError });
+        throw error;
+      }
       throw outcomeUnknown("handler_failed", err);
     }
 
@@ -282,10 +321,10 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
         ? await projectReceipt(result, input, handlerContext)
         : { kind: "write_receipt", version: 1, value: result } as Receipt);
     } catch (cause) {
-      await completeWrite(store, { ...owned, receipt: null, replayUnavailable: true, ttlMs, spentKeyRetentionMs }, clock);
+      await completeWrite(store, { ...owned, receipt: null, replayUnavailable: true, ttlMs, spentKeyRetentionMs }, clock, delays);
       throw replayUnavailable(cause);
     }
-    await completeWrite(store, { ...owned, receipt, ttlMs, spentKeyRetentionMs }, clock);
+    await completeWrite(store, { ...owned, receipt, ttlMs, spentKeyRetentionMs }, clock, delays);
     return { ok: true, dryRun: false, replay: false, result, receipt, correlationId, inputHash };
   }
 }

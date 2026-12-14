@@ -23,6 +23,54 @@ REQUEST = dict(operation="refund!", scope="tenant:é 😀", idempotency_key="ref
 
 
 class GuardFailures(unittest.TestCase):
+    def test_recovery_retries(self):
+        times = []
+
+        class Flaky(MemoryStore):
+            def complete(self, **kwargs):
+                times.append(kwargs["now_ms"])
+                if len(times) < 4:
+                    raise ConnectionError()
+                return super().complete(**kwargs)
+
+        guard = WriteGuard(store=Flaky(), clock=iter(range(30)).__next__, completion_retry_delays_ms=[0, 1, 1, 1])
+        guard.execute(**REQUEST, ttl_ms=800_000_000, handler=lambda *_: True)
+        self.assertEqual(len(set(times)), 4)
+        self.assertTrue(guard.execute(**REQUEST, handler=lambda *_: self.fail()).replay)
+
+    def test_recovery_marker(self):
+        failure = RuntimeError("private")
+
+        def fail(*_):
+            raise failure
+
+        with patch.object(MemoryStore, "complete", side_effect=ConnectionError()):
+            with self.assertRaises(WriteSafetyError) as caught:
+                WriteGuard(store=MemoryStore(), completion_retry_delays_ms=[0]).execute(**REQUEST, handler=fail)
+        self.assertEqual(caught.exception.code, "outcome_unknown")
+        self.assertIs(caught.exception.__cause__, failure)
+
+    def test_recovery_events_and_approval(self):
+        events = []
+        failure = RuntimeError("private")
+
+        async def observe(event):
+            events.append(event.type)
+            raise failure
+
+        async def fail(*_):
+            raise failure
+
+        guard = WriteGuard(store=MemoryStore(), on_event=observe)
+        for check in (fail, lambda _: {"status": "required"}):
+            with self.assertRaises(WriteSafetyError) as caught:
+                asyncio.run(guard.execute_async(**REQUEST, handler=fail, approval=ApprovalHook(check, fail)))
+            self.assertEqual((caught.exception.code, caught.exception.retryable), ("store_error", True))
+            self.assertIs(caught.exception.__cause__, failure)
+        for replay in (False, True):
+            self.assertEqual(asyncio.run(guard.execute_async(**REQUEST, handler=lambda *_: True)).replay, replay)
+        self.assertEqual(events, ["claim", "release", "store_error"] * 2 + ["claim", "complete", "replay"])
+
     def test_strict_scope_and_invocation_ids(self):
         guard = WriteGuard(store=MemoryStore())
         args = dict(operation="op", input_value={}, handler=lambda _, ctx: ctx.scope, idempotency_key="key")
@@ -159,7 +207,7 @@ class GuardFailures(unittest.TestCase):
 
         store = Completion()
         with self.assertRaises(WriteSafetyError) as failure:
-            WriteGuard(store=store, clock=lambda: 1).execute(**REQUEST, handler=lambda *_: "done")
+            WriteGuard(store=store, clock=lambda: 1, completion_retry_delays_ms=[0, 1, 1]).execute(**REQUEST, handler=lambda *_: "done")
         self.assertEqual((failure.exception.code, failure.exception.status, failure.exception.retryable),
                          ("outcome_unknown", 500, False))
         self.assertEqual(store.attempts, 3)
@@ -246,8 +294,10 @@ class GuardFailures(unittest.TestCase):
         def unavailable(_):
             raise ConnectionError("approval offline")
 
-        with self.assertRaises(ConnectionError):
+        with self.assertRaises(WriteSafetyError) as outage:
             guard.execute(**REQUEST, handler=self.fail, approval=ApprovalHook(unavailable, self.fail))
+        self.assertEqual(outage.exception.code, "store_error")
+        self.assertIsInstance(outage.exception.__cause__, ConnectionError)
         self.assertEqual(store.size(), 0)
         with self.assertRaises(WriteSafetyError) as failure:
             guard.execute(**REQUEST, handler=self.fail, approval=ApprovalHook(
@@ -561,7 +611,7 @@ class AsyncGuardFailures(unittest.IsolatedAsyncioTestCase):
             await resume.wait()
 
         store = RetryOnce()
-        guard = WriteGuard(store=store)
+        guard = WriteGuard(store=store, completion_retry_delays_ms=[0, 5])
         with patch("stackdeck_mcp_writes.guard.asyncio.sleep", pause):
             call = asyncio.create_task(guard.execute_async(**REQUEST, handler=lambda *_: "saved"))
             await asyncio.wait_for(entered.wait(), 1)

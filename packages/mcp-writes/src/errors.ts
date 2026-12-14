@@ -59,6 +59,7 @@ const preEffectBrand = Symbol.for("@stackdeck/mcp-writes/PreEffectError");
 
 export class WriteSafetyError extends Error {
   readonly [safetyBrand] = true;
+  declare readonly storeError?: unknown;
   correlationId?: string;
   readonly code: WriteSafetyErrorCode;
   readonly status: number;

@@ -20,6 +20,7 @@ declare const safetyBrand: unique symbol;
 declare const preEffectBrand: unique symbol;
 export declare class WriteSafetyError extends Error {
     readonly [safetyBrand] = true;
+    readonly storeError?: unknown;
     correlationId?: string;
     readonly code: WriteSafetyErrorCode;
     readonly status: number;

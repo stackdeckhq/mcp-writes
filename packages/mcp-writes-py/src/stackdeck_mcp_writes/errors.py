@@ -53,6 +53,7 @@ class WriteSafetyError(Exception):
         if code not in HTTP_STATUS_BY_CODE:
             raise ValueError(f"Unknown WriteSafetyError code: {code}")
         self.correlation_id: str | None = None
+        self.store_error: WriteSafetyError | None = None
         self.code = code
         self.message = message
         self.status = HTTP_STATUS_BY_CODE[code]

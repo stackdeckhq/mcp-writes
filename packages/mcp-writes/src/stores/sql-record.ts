@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { compareCodePoints, snapshotJson } from "../canonical.ts";
 import { WriteSafetyError } from "../errors.ts";
-import { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, deadline, retention, timestamp } from "../time.ts";
+import { DEFAULT_TTL_MS, deadline, retention, timestamp } from "../time.ts";
 import type { ClaimResult, ReconcileCompleteInput, StoreKey, StuckWriteRecord } from "../types.ts";
 
 const DEFAULT_STUCK_LIMIT = 100;
@@ -73,7 +73,7 @@ export function validateReconcile(input: Pick<ReconcileCompleteInput, "nowMs" | 
   if (input.action === "complete" && input.receipt === undefined) {
     throw new WriteSafetyError("validation", "Completing reconciliation requires a receipt.", { details: { field: "receipt" } });
   }
-  const { nowMs = Date.now(), ttlMs = DEFAULT_TTL_MS, spentKeyRetentionMs = DEFAULT_SPENT_KEY_RETENTION_MS } = input;
+  const { nowMs = Date.now(), ttlMs = DEFAULT_TTL_MS, spentKeyRetentionMs } = input;
   const now = timestamp(nowMs);
   const retainMs = retention(ttlMs, spentKeyRetentionMs);
   if (input.action === "complete") deadline(now, retainMs, "spentKeyRetentionMs");

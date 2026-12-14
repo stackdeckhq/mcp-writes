@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { compareCodePoints, snapshotJson } from "../canonical.js";
 import { WriteSafetyError } from "../errors.js";
-import { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, deadline, retention, timestamp } from "../time.js";
+import { DEFAULT_TTL_MS, deadline, retention, timestamp } from "../time.js";
 const DEFAULT_STUCK_LIMIT = 100;
 const MAX_STUCK_LIMIT = 1_000;
 const REVISION_PATTERN = /^rev1:[0-9a-f]{64}(?![\s\S])/;
@@ -57,7 +57,7 @@ export function validateReconcile(input) {
     if (input.action === "complete" && input.receipt === undefined) {
         throw new WriteSafetyError("validation", "Completing reconciliation requires a receipt.", { details: { field: "receipt" } });
     }
-    const { nowMs = Date.now(), ttlMs = DEFAULT_TTL_MS, spentKeyRetentionMs = DEFAULT_SPENT_KEY_RETENTION_MS } = input;
+    const { nowMs = Date.now(), ttlMs = DEFAULT_TTL_MS, spentKeyRetentionMs } = input;
     const now = timestamp(nowMs);
     const retainMs = retention(ttlMs, spentKeyRetentionMs);
     if (input.action === "complete")

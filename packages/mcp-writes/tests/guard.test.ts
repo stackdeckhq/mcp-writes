@@ -390,7 +390,7 @@ test("invalid decisions, thrown approval hooks and failed release stop before ex
   await assert.rejects(guard.execute({ ...options, approval: {
     check: () => { throw new Error("approval service failed"); },
     request: () => ({ approvalId: "never", status: "pending" }),
-  } }), /approval service failed/);
+  } }), { code: "store_error", retryable: true });
   assert.equal(memory.size(), 0);
   await assert.rejects(guard.execute({ ...options, approval: {
     check: () => ({ status: "pending", approvalId: "" }),

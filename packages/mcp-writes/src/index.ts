@@ -53,6 +53,7 @@ export type {
   SucceededRecord,
   WriteContext,
   WriteGuard,
+  WriteGuardEvent,
   WriteGuardOptions,
   WriteOutcome,
   WriteStore,

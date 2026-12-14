@@ -1,3 +1,4 @@
+import type { WriteSafetyErrorCode } from "./errors.ts";
 export interface StoreKey {
     scope: string;
     operation: string;
@@ -162,7 +163,16 @@ export interface ApprovalHook {
     check(input: ApprovalCheckInput): Promise<ApprovalCheckOutcome> | ApprovalCheckOutcome;
     request(input: ApprovalRequestInput): Promise<ApprovalRequestOutcome> | ApprovalRequestOutcome;
 }
+export interface WriteGuardEvent {
+    readonly type: WriteSafetyErrorCode | "claim" | "release" | "complete" | "dry_run" | "replay";
+    readonly operation: string;
+    readonly scope: string;
+    readonly correlationId: string;
+    readonly inputHash: string;
+}
 export interface WriteGuardOptions {
+    completionRetryDelaysMs?: readonly number[];
+    onEvent?: (event: WriteGuardEvent) => void | Promise<void>;
     allowDefaultScope?: boolean;
     store: WriteStore;
     /** Default lease duration for an in-flight write in milliseconds. Default: 30_000. */

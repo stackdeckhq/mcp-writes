@@ -28,7 +28,7 @@ test.each([true, false])("completion failure never frees a spent claim (throw=%s
     },
   };
   let now = 10;
-  const guard = createWriteGuard({ store, clock: () => now });
+  const guard = createWriteGuard({ store, clock: () => now, completionRetryDelaysMs: [0, 1, 1] });
   await assert.rejects(guard.execute({ ...request, handler: () => "result" }), {
     code: "outcome_unknown", httpStatus: 500, retryable: false,
     details: { reason: throws ? "completion_failed" : "lease_lost" },

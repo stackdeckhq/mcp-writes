@@ -122,7 +122,7 @@ class WriteStore(Protocol):
 
     def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
                  receipt: Any, ttl_ms: int, now_ms: int | None = None,
-                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 spent_key_retention_ms: int | None = None,
                  replay_unavailable: bool = False) -> bool: ...
 
     def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool: ...
@@ -137,7 +137,7 @@ class AsyncWriteStore(Protocol):
 
     async def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
                        receipt: Any, ttl_ms: int, now_ms: int | None = None,
-                       spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                       spent_key_retention_ms: int | None = None,
                        replay_unavailable: bool = False) -> bool: ...
 
     async def release(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str) -> bool: ...
@@ -152,7 +152,7 @@ class ReconcilableWriteStore(WriteStore, Protocol):
 
     def reconcile(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
                   action: ReconcileAction, revision: str, receipt: Any = _OMITTED, now_ms: int | None = None,
-                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS) -> bool: ...
+                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int | None = None) -> bool: ...
 
 
 def _now(now_ms: int | None) -> int:
@@ -271,7 +271,7 @@ def _decode_stuck(row: Sequence[Any]) -> StuckWriteRecord:
 
 
 def _validate_reconcile(action: ReconcileAction, revision: str, receipt: Any, now_ms: int | None,
-                        ttl_ms: int, spent_key_retention_ms: int) -> tuple[int, int]:
+                        ttl_ms: int, spent_key_retention_ms: int | None) -> tuple[int, int]:
     if action not in ("complete", "release"):
         raise WriteSafetyError("validation", "action must be complete or release.", details={"field": "action"})
     if not isinstance(revision, str) or not _REVISION_PATTERN.fullmatch(revision):
@@ -329,7 +329,7 @@ class MemoryStore:
 
     def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
                  receipt: Any, ttl_ms: int, now_ms: int | None = None,
-                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 spent_key_retention_ms: int | None = None,
                  replay_unavailable: bool = False) -> bool:
         key = (scope, operation, idempotency_key)
         now = _now(now_ms)
@@ -408,7 +408,7 @@ class MemoryStore:
 
     def reconcile(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
                   action: ReconcileAction, revision: str = "", receipt: Any = _OMITTED, now_ms: int | None = None,
-                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS) -> bool:
+                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int | None = None) -> bool:
         now, retain = _validate_reconcile(action, revision, receipt, now_ms, ttl_ms, spent_key_retention_ms)
         key = (scope, operation, idempotency_key)
         with self._lock:
@@ -492,7 +492,7 @@ class SqliteStore:
 
     def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
                  receipt: Any, ttl_ms: int, now_ms: int | None = None,
-                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 spent_key_retention_ms: int | None = None,
                  replay_unavailable: bool = False) -> bool:
         owned = (scope, operation, idempotency_key, claim_token)
         with self._transaction() as db:
@@ -537,7 +537,7 @@ class SqliteStore:
 
     def reconcile(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
                   action: ReconcileAction, revision: str = "", receipt: Any = _OMITTED, now_ms: int | None = None,
-                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS) -> bool:
+                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int | None = None) -> bool:
         key = (scope, operation, idempotency_key)
         where = f"{self._key_where} AND input_hash = ? AND {_STUCK_WHERE.format(now='?')}"
         with self._transaction() as db:
@@ -674,7 +674,7 @@ class PostgresStore:
 
     def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
                  receipt: Any, ttl_ms: int, now_ms: int | None = None,
-                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 spent_key_retention_ms: int | None = None,
                  replay_unavailable: bool = False) -> bool:
         retain = retention(ttl_ms, spent_key_retention_ms)
         deadline(_now(now_ms), retain, "spent_key_retention_ms")
@@ -727,7 +727,7 @@ class PostgresStore:
 
     def reconcile(self, *, scope: str, operation: str, idempotency_key: str, input_hash: str,
                   action: ReconcileAction, revision: str = "", receipt: Any = _OMITTED, now_ms: int | None = None,
-                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS) -> bool:
+                  ttl_ms: int = DEFAULT_TTL_MS, spent_key_retention_ms: int | None = None) -> bool:
         _, retain = _validate_reconcile(action, revision, receipt, now_ms, ttl_ms, spent_key_retention_ms)
         where = (f"{self._key_where} AND input_hash = %s AND {_STUCK_WHERE.format(now='observed.now_ms')}"
                  f" AND ({_PG_REVISION}) = %s")
@@ -794,7 +794,7 @@ class RedisStore:
 
     def complete(self, *, scope: str, operation: str, idempotency_key: str, claim_token: str,
                  receipt: Any, ttl_ms: int, now_ms: int | None = None,
-                 spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+                 spent_key_retention_ms: int | None = None,
                  replay_unavailable: bool = False) -> bool:
         retain = retention(ttl_ms, spent_key_retention_ms)
         deadline(_now(now_ms), retain, "spent_key_retention_ms")

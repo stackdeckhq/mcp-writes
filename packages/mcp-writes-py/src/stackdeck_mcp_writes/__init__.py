@@ -5,7 +5,7 @@ from .canonical import (
     validate_idempotency_key,
 )
 from .errors import WRITE_SAFETY_ERROR_CODES, PreEffectError, WriteSafetyError, WriteToolError
-from .guard import ApprovalBinding, ApprovalHook, ApprovalRequest, ReplayHook, WriteContext, WriteGuard, WriteOutcome, safe_write_tool
+from .guard import ApprovalBinding, ApprovalHook, ApprovalRequest, ReplayHook, WriteContext, WriteGuard, WriteGuardEvent, WriteOutcome, safe_write_tool
 from .stores import (
     POSTGRES_SCHEMA_SQL,
     REDIS_CLAIM_LUA,
@@ -65,6 +65,7 @@ __all__ = [
     "WRITE_SAFETY_ERROR_CODES",
     "WriteContext",
     "WriteGuard",
+    "WriteGuardEvent",
     "WriteOutcome",
     "WriteSafetyError",
     "WriteStore",

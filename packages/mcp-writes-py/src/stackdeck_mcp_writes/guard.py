@@ -8,7 +8,7 @@ import hashlib
 import inspect
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Generator
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any, TypedDict, get_origin, get_type_hints
@@ -16,7 +16,7 @@ from typing import Any, TypedDict, get_origin, get_type_hints
 from .canonical import _OMITTED, canonical_json, hash_snapshot, snapshot_binding_context, snapshot_json, validate_idempotency_key
 from .errors import PreEffectError, WriteSafetyError, WriteToolError
 from .stores import AsyncWriteStore, SqliteStore, WriteStore
-from .timing import DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS, current_ms, deadline, duration, retention
+from .timing import DEFAULT_TTL_MS, current_ms, deadline, duration, retention
 
 DEFAULT_LEASE_MS = 30_000
 DEFAULT_SCOPE = "default"
@@ -69,6 +69,15 @@ class ApprovalHook:
 
     check: Callable[[ApprovalBinding], Any]
     request: Callable[[ApprovalRequest], Any]
+
+
+@dataclass(frozen=True)
+class WriteGuardEvent:
+    type: str
+    operation: str
+    scope: str
+    correlation_id: str
+    input_hash: str
 
 
 @dataclass(frozen=True)
@@ -297,14 +306,29 @@ def _decision(value: Any, requested: bool = False) -> str:
     raise WriteSafetyError("store_error", "Approval hook returned an invalid decision.")
 
 
+def _approval_call(callback: Callable[..., Any], binding: Any) -> Generator[Any, Any, Any]:
+    try:
+        return (yield callback(binding))
+    except WriteSafetyError:
+        raise
+    except Exception as exc:
+        raise WriteSafetyError("store_error", "Approval hook failed.") from exc
+
+
 class WriteGuard:
     def __init__(
         self, *, store: WriteStore | AsyncWriteStore, default_lease_ms: int = DEFAULT_LEASE_MS,
-        default_ttl_ms: int = DEFAULT_TTL_MS, default_spent_key_retention_ms: int = DEFAULT_SPENT_KEY_RETENTION_MS,
+        default_ttl_ms: int = DEFAULT_TTL_MS, default_spent_key_retention_ms: int | None = None,
+        completion_retry_delays_ms: Sequence[int] = (0, 50, 150, 400, 1000),
+        on_event: Callable[[WriteGuardEvent], None | Awaitable[None]] | None = None,
         clock: Callable[[], int] | None = None, generate_id: Callable[[str], str] = _default_generate_id,
         allow_default_scope: bool = False,
     ) -> None:
         self._store = store
+        self._on_event = on_event
+        self._delays = tuple(completion_retry_delays_ms)
+        if not self._delays or any(type(ms) is not int or not 0 <= ms <= 2_147_483_647 for ms in self._delays):
+            raise WriteSafetyError("validation", "Provide at least one valid completion delay in milliseconds.")
         self._allow_default_scope = allow_default_scope
         self._default_lease_ms = duration(default_lease_ms, "default_lease_ms")
         self._default_ttl_ms = default_ttl_ms
@@ -362,8 +386,27 @@ class WriteGuard:
 
         return correlated()
 
-    def _flow(
-        self, *, correlation_id: str,
+    def _flow(self, **options: Any) -> Generator[Any, Any, WriteOutcome]:
+        events: list[str] = []
+        metadata: dict[str, str] = {}
+        flow = self._run(events=events, metadata=metadata, **options)
+        try:
+            result = yield from flow
+            events.append("dry_run" if result.dry_run else "replay" if result.replay else "complete")
+            return result
+        except WriteSafetyError as exc:
+            events.append(exc.code)
+            raise
+        finally:
+            if self._on_event is not None and metadata:
+                for kind in events:
+                    try:
+                        yield self._on_event(WriteGuardEvent(type=kind, **metadata))
+                    except Exception:
+                        pass
+
+    def _run(
+        self, *, events: list[str], metadata: dict[str, str], correlation_id: str,
         operation: str, input_value: Any, handler: ToolHook, scope: str | None,
         idempotency_key: str | None, dry_run: bool, intent: str | None, lease_ms: int | None,
         ttl_ms: int | None, spent_key_retention_ms: int | None, preview: ToolHook | None,
@@ -379,7 +422,7 @@ class WriteGuard:
         _receipt_pair(project_receipt, resolve_receipt)
         lease = self._default_lease_ms if lease_ms is None else lease_ms
         ttl = self._default_ttl_ms if ttl_ms is None else ttl_ms
-        retain = retention(ttl, self._default_retention_ms if spent_key_retention_ms is None else spent_key_retention_ms)
+        retain = retention(ttl, spent_key_retention_ms, self._default_retention_ms)
 
         def now_override() -> int | None:
             return self._clock() if self._clock is not None else None
@@ -396,6 +439,7 @@ class WriteGuard:
         context = WriteContext(operation=operation, scope=scope, correlation_id=correlation_id,
                                input_hash=input_hash, idempotency_key=key, intent=intent,
                                provider_key=None if key is None else _binding_key("mcpw_", scope, operation, key))
+        metadata.update(operation=operation, scope=scope, correlation_id=correlation_id, input_hash=input_hash)
         outcome = {"ok": True, "correlation_id": context.correlation_id, "input_hash": input_hash}
         if authorize is not None and (yield authorize(input_value, context)) is not True:
             raise WriteSafetyError("forbidden", "This caller is not authorized to perform the write.")
@@ -445,15 +489,18 @@ class WriteGuard:
         if claim.took_over_expired_lease:
             raise _outcome_unknown("lease_expired")
 
+        events.append("claim")
+
         def release_before_effect(exc: BaseException) -> Generator[Any, Any, None]:
             if not (yield store_call("release", self._store.release, **owned)):
                 raise WriteSafetyError("store_error", "Write claim could not be released before execution.") from exc
+            events.append("release")
 
         def complete(receipt: Any, unavailable: bool) -> Generator[Any, Any, None]:
             completion_error = None
-            for delay in (0, 0.005, 0.010):
+            for delay in self._delays:
                 if delay:
-                    yield _Delay(delay)
+                    yield _Delay(delay / 1000)
                 try:
                     updated = yield store_call("complete", self._store.complete, **owned, now_ms=now_override(), ttl_ms=ttl,
                         spent_key_retention_ms=retain, receipt=receipt, replay_unavailable=unavailable)
@@ -492,7 +539,7 @@ class WriteGuard:
                 binding = ApprovalBinding(scope=scope, operation=operation, idempotency_key=key, input_hash=input_hash,
                                           input=input_value, intent=intent,
                                           approval_key=_binding_key("mcpa_", scope, operation, key, input_hash))
-                decision = yield approval.check(binding.copy())
+                decision = yield from _approval_call(approval.check, binding.copy())
                 status = _decision(decision)
                 details: dict[str, Any] = {"input_hash": input_hash, "idempotency_key": key, "operation": operation}
                 if status == "required":
@@ -501,7 +548,7 @@ class WriteGuard:
                         details["preview"] = request["preview"] = yield preview(input_value, context)
                     if not (yield extend_lease(None)):
                         raise WriteSafetyError("store_error", "Write lease was lost before requesting approval.")
-                    decision = yield approval.request(request)
+                    decision = yield from _approval_call(approval.request, request)
                     status = _decision(decision, requested=True)
                 if decision.get("approval_id") is not None:
                     details["approval_id"] = decision["approval_id"]
@@ -525,6 +572,10 @@ class WriteGuard:
             yield _CANCELLED_PERSIST if isinstance(exc, asyncio.CancelledError) else _PERSIST
             try:
                 yield from complete(None, True)
+            except WriteSafetyError as marker_error:
+                error = _outcome_unknown("handler_failed")
+                error.store_error = marker_error
+                raise error from exc
             finally:
                 if isinstance(exc, asyncio.CancelledError):
                     raise exc

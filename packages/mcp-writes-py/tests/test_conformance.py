@@ -75,7 +75,7 @@ def check_stale_revision(case: unittest.TestCase, store: ReconcilableWriteStore)
             store.reconcile(**supplied)
         case.assertEqual(error.exception.code, invalid["code"])
         case.assertEqual(store.list_stuck(**query), [new_attempt])
-    case.assertTrue(store.reconcile(**dict(stale, revision=new_attempt.revision), action="complete", receipt=None))
+    case.assertTrue(store.reconcile(**dict(stale, revision=new_attempt.revision), action="complete", receipt=None, ttl_ms=800_000_000))
 
 
 def check_operator_pagination(case: unittest.TestCase, store: ReconcilableWriteStore) -> None:

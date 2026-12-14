@@ -21,7 +21,7 @@ export function deadline(now: number, amount: number, field: string): number {
   return timestamp(timestamp(now) + duration(amount, field), field);
 }
 
-export function retention(ttlMs: number, spentKeyRetentionMs = DEFAULT_SPENT_KEY_RETENTION_MS): number {
+export function retention(ttlMs: number, spentKeyRetentionMs = Math.max(ttlMs, DEFAULT_SPENT_KEY_RETENTION_MS)): number {
   duration(ttlMs, "ttlMs");
   if (duration(spentKeyRetentionMs, "spentKeyRetentionMs") < ttlMs) {
     throw new WriteSafetyError("validation", "spentKeyRetentionMs must be greater than or equal to ttlMs.");
