@@ -73,15 +73,26 @@ class RetryGuidance(unittest.TestCase):
             self.assertEqual(errors[-1], error["correlation_id"])
         self.assertEqual(seen, ["trace-123"])
 
-    def test_async_resolve_correlation_id(self):
-        async def resolve(payload, ctx):
-            return f"trace-{payload['value']}"
-
-        @safe_write_tool(WriteGuard(store=MemoryStore()), name="op", scope="tenant", resolve_correlation_id=resolve)
+    def test_async_tool_uses_sync_resolve_correlation_id_and_rejects_awaitable(self):
+        @safe_write_tool(WriteGuard(store=MemoryStore()), name="op", scope="tenant",
+                         resolve_correlation_id=lambda payload, ctx: f"trace-{payload['value']}")
         async def write(value: int):
             return value
 
         self.assertEqual(asyncio.run(write(value=7, idempotency_key="k"))["correlation_id"], "trace-7")
+
+        async def bad_resolve(payload, ctx):
+            return "trace-async"
+
+        @safe_write_tool(WriteGuard(store=MemoryStore()), name="op", scope="tenant",
+                         resolve_correlation_id=bad_resolve)
+        async def rejected(value: int):
+            return value
+
+        with self.assertRaises(Exception) as raised:
+            asyncio.run(rejected(value=7, idempotency_key="k2"))
+        error = public_error(raised.exception)
+        self.assertEqual((error["code"], error["details"]), ("validation", {"field": "correlation_id"}))
 
     def test_events_carry_only_allowlisted_outcome_unknown_reasons(self):
         now = [1_000]

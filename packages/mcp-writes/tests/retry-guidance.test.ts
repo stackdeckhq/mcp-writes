@@ -70,7 +70,7 @@ test("resolveCorrelationId reuses upstream trace IDs and validates them", async 
   const errors: string[] = [];
   const call = wrapMcpWriteTool<Record<string, unknown>, boolean, unknown, unknown, { trace?: unknown }>(guard, {
     name: "op", scope: "tenant",
-    resolveCorrelationId: (_args, extra) => Promise.resolve(extra.trace as string | undefined),
+    resolveCorrelationId: (_args, extra) => extra.trace as string | undefined,
     handler: (_input, ctx) => { seen.push(ctx.correlationId); return true; },
     onError: (_error, ctx) => { errors.push(ctx.correlationId); },
   });
@@ -84,7 +84,7 @@ test("resolveCorrelationId reuses upstream trace IDs and validates them", async 
   const maxUtf8 = "😀".repeat(50);
   const okUtf8 = await call({ idempotency_key: "k" }, { trace: maxUtf8 });
   assert.equal(okUtf8.structuredContent?.["correlation_id"], maxUtf8);
-  for (const trace of ["", "   ", "x".repeat(201), "😀".repeat(51), "\uD800", 42]) {
+  for (const trace of ["", "   ", "x".repeat(201), "😀".repeat(51), "\uD800", 42, Promise.resolve("async-trace")]) {
     const invalid = errorOf(await call({ idempotency_key: "k" }, { trace }));
     assert.equal(invalid.code, "validation");
     assert.deepEqual(invalid.details, { field: "correlationId" });
@@ -94,42 +94,30 @@ test("resolveCorrelationId reuses upstream trace IDs and validates them", async 
   assert.deepEqual(seen, ["trace-123"]);
 });
 
-test("wrapMcpWriteTool snapshots envelope and business input before yielding to resolveCorrelationId", async () => {
+test("synchronous resolveCorrelationId does not yield before envelope and input snapshot", async () => {
   const guard = createWriteGuard({ store: createMemoryStore() });
   let writes = 0;
   const seenCents: number[] = [];
-  const syncCall = wrapMcpWriteTool<Record<string, unknown>, number>(guard, {
+  const call = wrapMcpWriteTool<Record<string, unknown>, number>(guard, {
     name: "refund", scope: "tenant",
     resolveCorrelationId: () => "trace-sync",
     preview: () => ({ safe: true }),
     handler: (input) => { writes += 1; seenCents.push(input["cents"] as number); return input["cents"] as number; },
   });
   const dryArgs: Record<string, unknown> = { cents: 10, dry_run: true, idempotency_key: "k-dry" };
-  const dryPending = syncCall(dryArgs, {});
+  const dryPending = call(dryArgs, {});
   dryArgs["dry_run"] = false;
   const dryResult = await dryPending;
   assert.equal(dryResult.structuredContent?.["dry_run"], true);
   assert.equal(dryResult.structuredContent["correlation_id"], "trace-sync");
   assert.equal(writes, 0);
 
-  const syncArgs: Record<string, unknown> = { cents: 10, idempotency_key: "k-sync" };
-  const syncPending = syncCall(syncArgs, {});
-  syncArgs["cents"] = 500;
-  const syncResult = await syncPending;
-  assert.equal(syncResult.structuredContent?.["result"], 10);
-
-  const asyncCall = wrapMcpWriteTool<Record<string, unknown>, number>(guard, {
-    name: "refund", scope: "tenant",
-    resolveCorrelationId: async () => Promise.resolve("trace-async"),
-    handler: (input) => { writes += 1; seenCents.push(input["cents"] as number); return input["cents"] as number; },
-  });
-  const asyncArgs: Record<string, unknown> = { cents: 10, idempotency_key: "k-async" };
-  const asyncPending = asyncCall(asyncArgs, {});
-  asyncArgs["cents"] = 500;
-  const asyncResult = await asyncPending;
-  assert.equal(asyncResult.structuredContent?.["result"], 10);
-  assert.equal(asyncResult.structuredContent["correlation_id"], "trace-async");
-  assert.deepEqual(seenCents, [10, 10]);
+  const args: Record<string, unknown> = { cents: 10, idempotency_key: "k-sync" };
+  const pending = call(args, {});
+  args["cents"] = 500;
+  const result = await pending;
+  assert.equal(result.structuredContent?.["result"], 10);
+  assert.deepEqual(seenCents, [10]);
 });
 
 test("onEvent carries only allowlisted outcome_unknown reasons", async () => {

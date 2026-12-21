@@ -704,6 +704,8 @@ def _is_valid_correlation_id(value: Any) -> bool:
 
 def _resolved_correlation(value: Any, fallback: str) -> str:
     """Use an upstream trace ID when given; None keeps the generated corr_ ID."""
+    if inspect.iscoroutine(value):
+        value.close()
     if value is None:
         return fallback
     if _is_valid_correlation_id(value):
@@ -745,7 +747,7 @@ def safe_write_tool(
     allow_default_scope: bool = False, on_replay: ReplayHook | None = None,
     resolve_binding_context: Callable[[dict[str, Any], Any], Any] | None = None,
     resolve_scope: Callable[[dict[str, Any], Any], Any] | None = None,
-    resolve_correlation_id: Callable[[dict[str, Any], Any], Any] | None = None,
+    resolve_correlation_id: Callable[[dict[str, Any], Any], str | None] | None = None,
     preview: Callable[..., Any] | None = None, authorize: Callable[..., Any] | None = None, approval: ApprovalHook | None = None,
     project_receipt: ReceiptHook | None = None, resolve_receipt: ReceiptHook | None = None,
     lease_ms: int | None = None, ttl_ms: int | None = None, spent_key_retention_ms: int | None = None,
@@ -837,7 +839,7 @@ def safe_write_tool(
             try:
                 payload, ctx, handler = prepare(args, kwargs)
                 if resolve_correlation_id is not None:
-                    correlation = _resolved_correlation(_require_sync(resolve_correlation_id(payload, ctx)), correlation)
+                    correlation = _resolved_correlation(resolve_correlation_id(payload, ctx), correlation)
                 return _tool_result(_drive_sync(flow(payload, ctx, correlation, handler, idempotency_key, dry_run, intent)))
             except Exception as error:
                 if isinstance(error, WriteSafetyError):
@@ -856,10 +858,7 @@ def safe_write_tool(
             try:
                 payload, ctx, handler = prepare(args, kwargs)
                 if resolve_correlation_id is not None:
-                    resolved = resolve_correlation_id(payload, ctx)
-                    if inspect.isawaitable(resolved):
-                        resolved = await resolved
-                    correlation = _resolved_correlation(resolved, correlation)
+                    correlation = _resolved_correlation(resolve_correlation_id(payload, ctx), correlation)
                 return _tool_result(await _drive_async(flow(payload, ctx, correlation, handler, idempotency_key, dry_run, intent, async_mode=True)))
             except Exception as error:
                 if isinstance(error, WriteSafetyError):
