@@ -154,7 +154,7 @@ An unexpected callback exception outside execution may reach the MCP caller as `
 
 ### HTTP adapter
 
-The TypeScript `@stackdeck/mcp-writes/http` adapter reads `Idempotency-Key` case-insensitively. It trims values, treats empty values as absent and rejects distinct keys with `validation`. Fetch `Headers` and Node join repeated fields with a comma and a space. Keys cannot contain spaces, so the adapter splits a value only at a comma followed by whitespace. A single key such as `order,42` stays intact. The adapter passes the same correlation ID to the guard, error hook and `X-Correlation-Id` response header.
+The TypeScript `@stackdeck/mcp-writes/http` adapter reads `Idempotency-Key` case-insensitively. It splits combined comma-separated header values, trims values, treats empty values as absent and rejects distinct keys with `validation`, so HTTP `Idempotency-Key` headers must not contain commas. The adapter passes the same correlation ID to the guard, error hook and `X-Correlation-Id` response header.
 
 Success returns 200 with the result or preview. Replays include `Idempotency-Replayed: true`. Typed errors return their status with the same public view as the MCP adapter: `code`, a stable public `message`, `status`, `retryable` and only allowlisted `details` (`approval_id`, `idempotency_key`, `input_hash`, `operation`, `retry_after_ms`, `field`, `reason` and `preview`). Server-side messages, other details and causes stay out of the response, including those from a custom `PreEffectError`. For `in_progress`, round `retry_after_ms` up to whole seconds for `Retry-After`. Unexpected exceptions become non-retryable 500 `handler_error` responses without exception text. See [client retry guidance](docs/clients.md).
 
