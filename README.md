@@ -315,6 +315,8 @@ Initialize SQLite, PostgreSQL and MySQL stores with `init()`. Memory and Redis s
 
 Redis deployments need [persistence and a policy that prevents early key eviction](SPEC.md#4-claim-ownership-and-retention).
 
+Redis has no built-in reconciliation. `RedisStore` does not implement `listStuck` / `list_stuck` or `reconcile`. When a write ends with an unavailable receipt, the store calls `PERSIST` on its key, so the key never expires and stays stuck until an operator repairs it directly in Redis. Use a SQLite, PostgreSQL or MySQL store if you want built-in reconciliation, or plan to find and fix stuck Redis keys as part of your operations.
+
 The TypeScript Redis store accepts a `RedisEvalClient` with `eval(script, keys, args)`, plus built-in `nodeRedisClient(redis)` and `ioRedisClient(redis)` helpers from `@stackdeck/mcp-writes/stores/redis`. Python `PostgresStore` accepts an autocommit psycopg/DB-API connection or a `query_fn` callable, and `RedisStore(client, key_prefix=...)` accepts a redis-py client.
 
 Return plain JSON values from handlers (no raw SDK objects with non-enumerable properties, custom prototypes, dataclasses, or Pydantic models), or supply both `projectReceipt`/`resolveReceipt` (`project_receipt`/`resolve_receipt` in Python). The default receipt window is 24 hours. A key with a saved receipt remains spent for seven days from completion. During that period, `expired` means the write already completed and its replay receipt expired. Check current state. Do not resend the write, even with a new idempotency key.
@@ -367,7 +369,7 @@ assert report.passed, report.checks
 
 Direct guards can bind extra server-controlled JSON context to the input hash in TypeScript, Python, and Rust. Omit the context to keep the original hash. Explicit JSON `null` is a binding value. Changing context on a spent key returns `conflict`.
 
-Direct TypeScript and Python guards add a replay hook for access checks that need the resolved result. The MCP adapters do not pass binding context or the replay hook. TypeScript captures the hook when `execute` starts. PostgreSQL and MySQL stores can resolve a tenant-scoped request connection at call time. Python request connections can run concurrently. Set `schemaName` in TypeScript or `schema_name` in Python to select a PostgreSQL schema or MySQL database explicitly.
+Direct TypeScript and Python guards add a replay hook for access checks that need the resolved result. TypeScript captures the hook when `execute` starts. Both MCP adapters pass these through. In TypeScript, `wrapMcpWriteTool` and `registerSafeWriteTool` accept `resolveBindingContext(input, extra)` and `onReplay(result, input, ctx, extra)`. In Python, `safe_write_tool` accepts `resolve_binding_context(data, server_ctx)` and `on_replay(result, data, write_ctx)`. PostgreSQL and MySQL stores can resolve a tenant-scoped request connection at call time. Python request connections can run concurrently. Set `schemaName` in TypeScript or `schema_name` in Python to select a PostgreSQL schema or MySQL database explicitly.
 
 In TypeScript and Python, Memory, SQLite, PostgreSQL and MySQL stores can list and reconcile stuck writes. Use the last record's `cursor` to fetch the next page. Pass the record's `revision` along with its key and input hash so an older operator decision cannot change a later attempt. See the [TypeScript guide](packages/mcp-writes/README.md), [Python guide](packages/mcp-writes-py/README.md), [Rust guide](packages/mcp-writes-rs/README.md), and [upgrade notes](CHANGELOG.md#upgrading-from-010).
 
@@ -392,7 +394,13 @@ pnpm gate
 pnpm bench
 ```
 
-Runnable examples: [examples/refund-tool/demo.ts](examples/refund-tool/demo.ts), [examples/db-write-tool/demo.ts](examples/db-write-tool/demo.ts), and [examples/refund-tool-py/demo.py](examples/refund-tool-py/demo.py).
+Runnable examples: [examples/refund-tool/demo.ts](examples/refund-tool/demo.ts), [examples/db-write-tool/demo.ts](examples/db-write-tool/demo.ts), [examples/sqlite-restart/demo.ts](examples/sqlite-restart/demo.ts), and [examples/refund-tool-py/demo.py](examples/refund-tool-py/demo.py).
+
+To see a receipt survive a restart, run the file-backed SQLite demo. It commits a write, closes and reopens the database, retries with the same key, and checks that the handler ran once and the retry replayed the saved receipt:
+
+```sh
+node examples/sqlite-restart/demo.ts
+```
 
 The live integration job supplies PostgreSQL and Redis connection URLs and installs FastMCP and Python drivers in an isolated environment.
 

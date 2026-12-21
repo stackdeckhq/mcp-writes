@@ -40,13 +40,13 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 - When a retry must match server-controlled context, use `bindingContext` (TypeScript) or `binding_context` (Python and Rust) on the direct guard. The context changes the hash. Omission keeps the original hash, and explicit null is included. A mismatch returns `conflict`.
 - For access checks that require the resolved replay result, use `onReplay` or `on_replay` on the TypeScript or Python direct guard. TypeScript captures the callback when `execute` starts. Keep the pre-replay `authorize` check.
 - For Postgres row-level security, use `createPostgresStore({ client: resolveClient })` or `PostgresStore(client=resolve_client)` to resolve a request-owned connection. The application sets and clears the verified tenant context. Set `schemaName` or `schema_name` to point the store to an existing schema. Initialize with a privileged client.
-- Memory, SQLite, PostgreSQL and MySQL expose `listStuck` / `list_stuck` and `reconcile` in TypeScript and Python. Use the last row's `cursor` to continue listing. Authorize the operator and confirm the effect with the provider or database. Pass the listed key, input hash, and `revision` when completing or releasing a stuck attempt. Supply a JSON receipt for `complete`. Redis and Rust use application-managed reconciliation. See the [operator contract](../SPEC.md#7-operator-reconciliation).
+- Memory, SQLite, PostgreSQL and MySQL expose `listStuck` / `list_stuck` and `reconcile` in TypeScript and Python. Use the last row's `cursor` to continue listing. Authorize the operator and confirm the effect with the provider or database. Pass the listed key, input hash, and `revision` when completing or releasing a stuck attempt. Supply a JSON receipt for `complete`. Without receipt hooks, wrap the recovered result as `{"kind":"write_receipt","version":1,"value":result}` so retries replay it. A placeholder such as JSON null keeps the key spent, but retries return `replay_unavailable`. Redis and Rust use application-managed reconciliation. `RedisStore` does not implement `listStuck` / `list_stuck` or `reconcile`, and it calls `PERSIST` on keys with an unavailable receipt, so they never expire. Use a SQL store for built-in reconciliation, or manage stuck Redis keys operationally. See the [operator contract](../SPEC.md#7-operator-reconciliation).
 
 ## First-try API reference and gotchas
 
 ### TypeScript (`@stackdeck/mcp-writes`)
 
-- Subpath exports: `.`, `/mcp`, `/stores/memory`, `/stores/sqlite`, `/stores/postgres`, `/stores/redis`, `/testing`.
+- Subpath exports: `.`, `/http`, `/mcp`, `/stores/memory`, `/stores/sqlite`, `/stores/mysql`, `/stores/postgres`, `/stores/redis`, `/testing`.
 - `withWriteEnvelope(z, shape)` takes a raw Zod shape `{ amount_cents: z.number() }`, not `z.object({ ... })`.
 - `createWriteGuard({ store })`, `createSqliteStore({ db })` (`store.init()`), `createPostgresStore({ client })` (`await store.init()`), `createRedisStore({ client, keyPrefix })`.
 - Custom `SqliteDatabaseLike` adapters must implement `all(...params)` on prepared statements.
@@ -67,5 +67,5 @@ Use this skill when a tool changes a database, calls a payment provider, or perf
 
 - Inputs and receipts use the crate's `JsonValue` enum (not `serde_json::Value`).
 - Build requests with `ExecuteRequest { scope: Some(...), idempotency_key: Some(...), ..ExecuteRequest::new("op", input) }`.
-- Four guard methods match optional hooks: `execute`, `execute_with_preview`, `execute_with_pre_effect` (returning `HandlerError::BeforeEffect(err)` or `HandlerError::Uncertain(err)`), and `execute_with_preview_and_pre_effect`. Handler error types must satisfy `E: From<WriteSafetyError>`.
+- Four guard methods match optional hooks: `execute`, `execute_with_preview`, `execute_with_pre_effect` (returning `HandlerError::BeforeEffect(err)` or `HandlerError::MayHaveRun(err)`), and `execute_with_preview_and_pre_effect`. Handler error types must satisfy `E: From<WriteSafetyError>`.
 - Call `ctx.extend_lease(Option<i64>)` during long writes.

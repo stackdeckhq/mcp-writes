@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { createWriteGuard, isWriteSafetyError, WriteSafetyError } from "../src/index.ts";
+import type { DefaultWriteReceipt } from "../src/index.ts";
 import { createMemoryStore } from "../src/stores/memory.ts";
 
 const recovery = { operation: "op", scope: "tenant", input: "private", idempotencyKey: "key", handler: () => true };
@@ -76,4 +77,35 @@ test("recovery reports guard decisions and keeps typed approval errors", async (
   await assert.rejects(guard.execute(other), { code: "expired" });
   assert.deepEqual(events, ["claim", "release", "forbidden", "claim", "release", "approval_required",
     "claim", "outcome_unknown", "replay_unavailable", "in_progress", "claim", "complete", "expired"]);
+});
+
+async function strandedWrite(idempotencyKey: string) {
+  const store = createMemoryStore();
+  const guard = createWriteGuard({ store });
+  const call = { ...recovery, idempotencyKey };
+  await assert.rejects(guard.execute({ ...call, handler: () => { throw new Error("timeout"); } }), { code: "outcome_unknown" });
+  await assert.rejects(guard.execute(call), { code: "replay_unavailable" });
+  const [stuck] = await store.listStuck({ scope: "tenant", operation: "op" });
+  assert.ok(stuck);
+  const { scope, operation, inputHash, revision } = stuck;
+  const complete = (receipt: unknown) =>
+    store.reconcile({ action: "complete", scope, operation, idempotencyKey, inputHash, revision, receipt });
+  return { guard, call, complete };
+}
+
+test("recovery: reconcile complete with the default receipt envelope restores replay", async () => {
+  const { guard, call, complete } = await strandedWrite("envelope");
+  const receipt: DefaultWriteReceipt<{ refund: string }> = { kind: "write_receipt", version: 1, value: { refund: "re_1" } };
+  assert.equal((await complete(receipt)).updated, true);
+  let runs = 0;
+  const outcome = await guard.execute({ ...call, handler: () => { runs++; return { refund: "re_2" }; } });
+  assert.equal(runs, 0);
+  assert.equal(outcome.replay, true);
+  assert.deepEqual(outcome.result, { refund: "re_1" });
+});
+
+test("recovery: a placeholder receipt keeps the key spent but replay stays unavailable", async () => {
+  const { guard, call, complete } = await strandedWrite("placeholder");
+  assert.equal((await complete(null)).updated, true);
+  await assert.rejects(guard.execute({ ...call, handler: () => assert.fail("must not run") }), { code: "replay_unavailable" });
 });

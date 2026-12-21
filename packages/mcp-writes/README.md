@@ -94,6 +94,7 @@ registerSafeWriteTool(server, guard, {
 - `@stackdeck/mcp-writes/stores/memory` for tests and single-process servers.
 - `@stackdeck/mcp-writes/stores/sqlite` for local and stdio MCP servers (call `store.init()`).
 - `@stackdeck/mcp-writes/stores/postgres` for multi-instance HTTP MCP servers (call `await store.init()`).
+- `@stackdeck/mcp-writes/stores/mysql` for MySQL 8.0.16 or newer through `createMysqlStore({ client: mysql2Client(pool) })` (call `await store.init()`).
 - `@stackdeck/mcp-writes/stores/redis` for distributed MCP servers using atomic Lua scripts. Wrap `node-redis` with `createRedisStore({ client: nodeRedisClient(redis), keyPrefix })` or `ioredis` with `createRedisStore({ client: ioRedisClient(redis), keyPrefix })` (or pass any custom `RedisEvalClient`).
 - `@stackdeck/mcp-writes/testing` exporting `verifyWriteSafetyStore` for custom store adapters.
 - **Plain JSON receipts:** Return plain JSON objects from handlers (do not return raw SDK responses with non-enumerable properties such as Stripe's `lastResponse`), or supply both `projectReceipt` and `resolveReceipt` together.
@@ -110,7 +111,9 @@ Pass an optional `onReplay(result, input, ctx)` to `guard.execute` if an access 
 
 `createPostgresStore({ client, schemaName })` accepts a static query client or a function that returns a client or a promise of one. For example, pass a function that retrieves an RLS-scoped connection from the current request. The adapter resolves it for each store call. Your application sets up and releases the connection. Set the optional `schemaName` to target an existing schema explicitly. Run schema initialization separately with a privileged client.
 
-On memory, SQLite, and PostgreSQL, call `store.listStuck({ scope, operation, limit })` to see expired leases and unavailable receipts. Pass the last record's `cursor` with the same filters to get the next page. After confirming the outcome, pass the listed key, `inputHash`, and `revision` to `store.reconcile`. Use `action: "complete"` with a JSON receipt or `action: "release"` if the effect never occurred and the previous worker can no longer perform it. If `updated` is false, fetch the current state before making another decision. Custom `SqliteDatabaseLike` adapters must implement `all(...params)` on prepared statements. Redis reconciliation is application-managed. See the [operator contract](../../SPEC.md#7-operator-reconciliation).
+On memory, SQLite, PostgreSQL, and MySQL, call `store.listStuck({ scope, operation, limit })` to see expired leases and unavailable receipts. Pass the last record's `cursor` with the same filters to get the next page. After confirming the outcome, pass the listed key, `inputHash`, and `revision` to `store.reconcile`. Use `action: "complete"` with a JSON receipt or `action: "release"` if the effect never occurred and the previous worker can no longer perform it. Without receipt hooks, pass the recovered result as `{ kind: "write_receipt", version: 1, value: result }` so retries replay it. A placeholder such as `null` keeps the key spent, but retries keep returning `replay_unavailable`. If `updated` is false, fetch the current state before making another decision. Custom `SqliteDatabaseLike` adapters must implement `all(...params)` on prepared statements. See the [operator contract](../../SPEC.md#7-operator-reconciliation).
+
+The Redis store has no built-in reconciliation. It does not implement `listStuck` or `reconcile`. When a write ends with an unavailable receipt, it calls `PERSIST` on the key, so the key never expires and stays stuck until an operator repairs it in Redis. Use a SQL store for built-in reconciliation, or manage stuck Redis keys as part of your operations.
 
 ## License
 

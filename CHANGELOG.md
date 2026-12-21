@@ -7,6 +7,10 @@
 - Add `resolveCorrelationId` to the TypeScript MCP adapter and `resolve_correlation_id` to the Python adapter so a tool can reuse an upstream trace ID.
 - Add an optional `reason` to TypeScript and Python guard events. It is set only on `outcome_unknown`, from a fixed allowlist.
 - Document what the input hash sees after schema validation, why defaults must be deterministic, and how to change schemas safely while keys stay bound.
+- **Security** HTTP error responses now use the same public view as MCP errors. They return stable public messages and only allowlisted details, so internal store action names and custom `PreEffectError` messages or details stay on the server.
+- The HTTP adapter now keeps an `Idempotency-Key` that contains a comma, such as `order,42`. It still rejects distinct repeated headers, which Fetch and Node join with a comma and a space.
+- Document the default receipt envelope for operator reconciliation, the seven-day retry deadline for delayed clients and jobs, and that Redis stores keep unavailable receipts with `PERSIST` and have no built-in reconciliation.
+- Add a file-backed SQLite example that replays a saved receipt after a restart.
 
 ## 0.4.2 (2026-12-14)
 
@@ -51,7 +55,7 @@
 ### Upgrading from 0.1.0
 
 - Add `binding_context` to Rust `ExecuteRequest` struct literals. Prefer `ExecuteRequest::new`, which defaults it to `None`.
-- Custom TypeScript `SqliteDatabase` adapters typed as `SqliteDatabaseLike` must implement `all(...params)` on prepared statements to support `listStuck`.
+- Custom TypeScript SQLite adapters typed as `SqliteDatabaseLike` must implement `all(...params)` on prepared statements to support `listStuck`.
 
 ## 0.1.0 (2026-12-04)
 - Initial `SPEC.md` wire contract and state machine with canonical SHA-256 input binding, authorization hooks, dry-run previews, lease ownership, scoped provider idempotency keys, fail-closed `outcome_unknown` handling, explicit pre-effect release (`PreEffectError` / `HandlerError::BeforeEffect`), and replayable write receipts.

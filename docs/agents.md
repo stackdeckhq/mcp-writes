@@ -5,6 +5,7 @@
 1. Generate one `idempotency_key` per logical write. Use 1 to 200 printable ASCII characters without spaces.
 2. After a transport timeout, retry with the same key and identical business arguments. Follow the tool's error code when it returns one.
 3. Use `dry_run: true` for a preview. Supply a key if the tool schema requires one. The preview leaves the key available for the write.
+4. Retry a key only while the write is younger than the server's spent-key retention (seven days by default). After that, the server may treat the same key and input as a new write. A delayed or resumed job past that age must stop retrying and reconcile instead: read the current state and record what actually happened.
 
 | Result | Agent action |
 | --- | --- |
@@ -33,4 +34,4 @@ An unchanged request can conflict if the server's binding context changes. Keep 
 
 TypeScript and Python servers can reject a replay through `onReplay` or `on_replay` if the current actor lacks access to the resolved result. TypeScript captures the callback when `execute` starts. For PostgreSQL, a per-request client can enforce tenant isolation on receipts through row-level security. Python supports concurrent request-owned connections. Set `schemaName` or `schema_name` when the receipt table belongs to a specific PostgreSQL schema.
 
-Operators can use `listStuck` / `list_stuck` on memory, SQLite, or PostgreSQL. To get the next page, pass the last record's `cursor` with the same filters. Pass the listed key, input hash, and `revision` to `reconcile`. Complete a confirmed write with a recovered JSON receipt. Release a key only when the write never occurred and the earlier worker can no longer perform it. If the revision has changed, fetch the current attempt and verify its outcome. See the [operator contract](../SPEC.md#7-operator-reconciliation).
+Operators can use `listStuck` / `list_stuck` on memory, SQLite, PostgreSQL, or MySQL. Redis stores do not implement them. To get the next page, pass the last record's `cursor` with the same filters. Pass the listed key, input hash, and `revision` to `reconcile`. Complete a confirmed write with a recovered JSON receipt. Without receipt hooks, wrap the recovered result in the default envelope `{"kind":"write_receipt","version":1,"value":<result>}` so later retries replay it. A placeholder such as JSON `null` keeps the key spent, but retries keep returning `replay_unavailable`. Release a key only when the write never occurred and the earlier worker can no longer perform it. If the revision has changed, fetch the current attempt and verify its outcome. See the [operator contract](../SPEC.md#7-operator-reconciliation).
