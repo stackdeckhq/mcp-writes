@@ -12,7 +12,7 @@ const send = () => fetch("/refunds", {
 });
 ```
 
-Never use `Date.now()` or generate another UUID on retry. Call `send()` again with the same account, route, key and body.
+Never use `Date.now()` or generate another UUID on retry. Do not put commas in HTTP `Idempotency-Key` values because HTTP proxies, Fetch `Headers`, and Node combine repeated headers with commas. Call `send()` again with the same account, route, key and body.
 
 | Response | What to do |
 | --- | --- |

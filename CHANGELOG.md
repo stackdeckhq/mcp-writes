@@ -8,8 +8,7 @@
 - Add an optional `reason` to TypeScript and Python guard events. It is set only on `outcome_unknown`, from a fixed allowlist.
 - Document what the input hash sees after schema validation, why defaults must be deterministic, and how to change schemas safely while keys stay bound.
 - **Security** HTTP error responses now use the same public view as MCP errors. They return stable public messages and only allowlisted details, so internal store action names, custom `PreEffectError` messages, and custom details stay on the server. Only allowlisted public details reach the client, such as `field` on a `validation` error.
-- The HTTP adapter now keeps an `Idempotency-Key` that contains a comma, such as `order,42`. It still rejects distinct repeated headers, which Fetch and Node join with a comma and a space.
-- Document the default receipt envelope for operator reconciliation, the seven-day retry deadline for delayed clients and jobs, and that Redis stores keep unavailable receipts with `PERSIST` and have no built-in reconciliation.
+- Document the default receipt envelope for operator reconciliation, the seven-day retry deadline for delayed clients and jobs, that HTTP `Idempotency-Key` headers must not contain commas, and that Redis stores keep unavailable receipts with `PERSIST` and have no built-in reconciliation.
 - Add a file-backed SQLite example that replays a saved receipt after a restart.
 
 ## 0.4.2 (2026-12-14)
