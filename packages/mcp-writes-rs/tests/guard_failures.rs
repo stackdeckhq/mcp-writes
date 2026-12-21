@@ -169,7 +169,13 @@ fn expired_claim_preserves_the_input_and_heartbeat_is_owned() {
     let mismatch = (&store).claim(ClaimRequest { now_ms: 11, input_hash: "changed", claim_token: "bad", ..original }).unwrap();
     assert!(matches!(mismatch, ClaimResult::InProgress { record, .. } if record.input_hash == "bound"));
     let stale = ExecuteRequest { now_ms: Some(11), ..request() };
-    assert_eq!(guard.execute(stale, unexpected).unwrap_err().code, ErrorCode::Conflict);
+    let conflict = guard.execute(stale, unexpected).unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::Conflict);
+    assert_eq!(
+        conflict.message,
+        "This idempotency_key was already used with different input. \
+         Do not generate a new idempotency key without confirming the intended write.",
+    );
     let same = (&store).claim(ClaimRequest { now_ms: 11, claim_token: "second", ..original }).unwrap();
     assert!(matches!(same, ClaimResult::InProgress { record, .. } if record.claim_token == "first"));
     let other = ExecuteRequest { idempotency_key: Some("new"), ..request() };

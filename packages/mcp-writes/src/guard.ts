@@ -1,4 +1,4 @@
-import { DEFAULT_JSON_BYTES, DEFAULT_JSON_NODES, canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateIdempotencyKey } from "./canonical.ts";
+import { DEFAULT_JSON_BYTES, DEFAULT_JSON_NODES, canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateCorrelationId, validateIdempotencyKey } from "./canonical.ts";
 import { isPreEffectError, WriteSafetyError, isWriteSafetyError } from "./errors.ts";
 import { DEFAULT_TTL_MS, deadline, duration, retention } from "./time.ts";
 import type {
@@ -22,6 +22,22 @@ export const DEFAULT_SCOPE = "default";
 export const EXPIRED_RECEIPT_MESSAGE =
   "The write already completed and its replay receipt expired. " +
   "Check current state. Do not resend the write, even with a new idempotency key.";
+
+export const OUTCOME_UNKNOWN_MESSAGE =
+  "The write may have executed. Stop automatic retries and do not retry with a new idempotency key. " +
+  "Reconcile its outcome first.";
+
+export const CONFLICT_MESSAGE =
+  "This idempotency_key was already used with different input. " +
+  "Do not generate a new idempotency key without confirming the intended write.";
+
+const OUTCOME_UNKNOWN_REASONS: ReadonlySet<string> = new Set(["lease_expired", "handler_failed", "lease_lost", "completion_failed"]);
+
+/** Only allowlisted reasons reach observers, so events never leak input, secrets or exception text. */
+function eventReason(error: WriteSafetyError): string | undefined {
+  const reason = error.code === "outcome_unknown" ? error.details?.["reason"] : undefined;
+  return typeof reason === "string" && OUTCOME_UNKNOWN_REASONS.has(reason) ? reason : undefined;
+}
 
 export function defaultGenerateId(prefix: string): string {
   return `${prefix}_${globalThis.crypto.randomUUID().replaceAll("-", "")}`;
@@ -70,7 +86,7 @@ async function completeWrite(store: WriteStore, input: CompleteInput, clock: Wri
 }
 
 function outcomeUnknown(reason: string, cause?: unknown): WriteSafetyError {
-  return new WriteSafetyError("outcome_unknown", "The write may have executed. Reconcile its outcome before retrying.", {
+  return new WriteSafetyError("outcome_unknown", OUTCOME_UNKNOWN_MESSAGE, {
     cause,
     details: { reason },
   });
@@ -153,20 +169,13 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
     async execute<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>>(
       options: ExecuteWriteOptions<I, R, P, Receipt>,
     ): Promise<WriteOutcome<R, P, Receipt>> {
-      let correlationId: string;
-      if (options.correlationId === undefined) {
-        correlationId = generateId("corr");
-      } else if (typeof options.correlationId === "string" && options.correlationId.trim().length > 0 && options.correlationId.length <= 200) {
-        correlationId = options.correlationId;
-      } else {
-        throw new WriteSafetyError("validation", "correlationId must be a non-empty string of at most 200 characters.", {
-          details: { field: "correlationId" },
-        });
-      }
+      const correlationId = options.correlationId === undefined
+        ? generateId("corr")
+        : validateCorrelationId(options.correlationId);
       const events: WriteGuardEvent[] = [];
       let metadata: Omit<WriteGuardEvent, "type"> | undefined;
-      const record = (type: WriteGuardEvent["type"]) => {
-        if (onEvent && metadata) events.push({ ...metadata, type });
+      const record = (type: WriteGuardEvent["type"], reason?: string) => {
+        if (onEvent && metadata) events.push({ ...metadata, type, ...(reason !== undefined ? { reason } : {}) });
       };
       try {
         const result = await run(options, correlationId, (fields) => { metadata = fields; }, record);
@@ -175,7 +184,7 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
       } catch (error) {
         if (isWriteSafetyError(error)) {
           error.correlationId = correlationId;
-          record(error.code);
+          record(error.code, eventReason(error));
         }
         throw error;
       } finally {
@@ -252,7 +261,7 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
     );
     if (claim.outcome !== "claimed") {
       if (claim.record.inputHash !== inputHash) {
-        throw new WriteSafetyError("conflict", "This idempotency_key was already used with different input.");
+        throw new WriteSafetyError("conflict", CONFLICT_MESSAGE);
       }
       const observedNow = claim.nowMs ?? localNow;
       if (claim.outcome === "in_progress") {

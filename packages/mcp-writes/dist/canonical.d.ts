@@ -1,4 +1,6 @@
 export declare function validateIdempotencyKey(value: unknown): string;
+/** Non-empty UTF-8 string of at most 200 bytes with no lone surrogates. */
+export declare function validateCorrelationId(value: unknown): string;
 /** Compare two strings by Unicode code point order so JS, Python, and Rust agree. */
 export declare function compareCodePoints(left: string, right: string): number;
 export declare const DEFAULT_JSON_BYTES: number;

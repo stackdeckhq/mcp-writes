@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Strengthen the public `outcome_unknown` and `conflict` messages in all three languages. Both now tell an autonomous agent not to retry with a new idempotency key. Conformance vectors lock the text.
+- Rust now returns the same `conflict` message when the key is bound to different input while a claim is in progress.
+- Add `resolveCorrelationId` to the TypeScript MCP adapter and `resolve_correlation_id` to the Python adapter so a tool can reuse an upstream trace ID.
+- Add an optional `reason` to TypeScript and Python guard events. It is set only on `outcome_unknown`, from a fixed allowlist.
+- Document what the input hash sees after schema validation, why defaults must be deterministic, and how to change schemas safely while keys stay bound.
+- **Security** HTTP error responses now use the same public view as MCP errors. They return stable public messages and only allowlisted details, so internal store action names, custom `PreEffectError` messages, and custom details stay on the server. Only allowlisted public details reach the client, such as `field` on a `validation` error.
+- Document the default receipt envelope for operator reconciliation, the seven-day retry deadline for delayed clients and jobs, that HTTP `Idempotency-Key` headers must not contain commas, and that Redis stores keep unavailable receipts with `PERSIST` and have no built-in reconciliation.
+- Add a file-backed SQLite example that replays a saved receipt after a restart.
+
 ## 0.4.2 (2026-12-14)
 
 - Fix MySQL InnoDB lock-upgrade deadlocks (`ER_LOCK_DEADLOCK`) when concurrent caller-owned transactions claim or replay an active or completed key. Contended claims now read the committed row with `SELECT ... FOR SHARE` and only run `UPDATE` when a row is actually expired.
@@ -43,7 +54,7 @@
 ### Upgrading from 0.1.0
 
 - Add `binding_context` to Rust `ExecuteRequest` struct literals. Prefer `ExecuteRequest::new`, which defaults it to `None`.
-- Custom TypeScript `SqliteDatabase` adapters typed as `SqliteDatabaseLike` must implement `all(...params)` on prepared statements to support `listStuck`.
+- Custom TypeScript SQLite adapters typed as `SqliteDatabaseLike` must implement `all(...params)` on prepared statements to support `listStuck`.
 
 ## 0.1.0 (2026-12-04)
 - Initial `SPEC.md` wire contract and state machine with canonical SHA-256 input binding, authorization hooks, dry-run previews, lease ownership, scoped provider idempotency keys, fail-closed `outcome_unknown` handling, explicit pre-effect release (`PreEffectError` / `HandlerError::BeforeEffect`), and replayable write receipts.

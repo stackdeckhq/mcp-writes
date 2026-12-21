@@ -1,6 +1,7 @@
-import { snapshotJson } from "./canonical.js";
+import { snapshotJson, validateCorrelationId } from "./canonical.js";
 import { WriteSafetyError, isWriteSafetyError } from "./errors.js";
-import { DEFAULT_SCOPE, defaultGenerateId, EXPIRED_RECEIPT_MESSAGE, assertReceiptHooks } from "./guard.js";
+import { DEFAULT_SCOPE, defaultGenerateId, assertReceiptHooks } from "./guard.js";
+import { publicWriteSafetyError } from "./public-error.js";
 function isArgumentObject(args) {
     return typeof args === "object" && args !== null && !Array.isArray(args);
 }
@@ -31,28 +32,9 @@ export function withWriteEnvelope(z, shape) {
 function stripEnvelopeFields(args) {
     return Object.fromEntries(Object.entries(args).filter(([key]) => !Object.hasOwn(MCP_WRITE_ENVELOPE_PROPERTIES, key)));
 }
-const PUBLIC_MESSAGES = {
-    validation: "The write arguments are invalid.",
-    forbidden: "This caller is not authorized to perform the write.",
-    conflict: "This idempotency_key was already used with different input.",
-    in_progress: "A write with this idempotency_key is in progress.",
-    expired: EXPIRED_RECEIPT_MESSAGE,
-    replay_unavailable: "The write may have run and its receipt is unavailable. Reconcile without writing again.",
-    outcome_unknown: "The write may have executed. Reconcile its outcome before retrying.",
-    approval_required: "This write requires human approval before execution.",
-    store_error: "The write store is unavailable. Retry with the same key and input when it recovers.",
-};
-const PUBLIC_DETAILS = new Set(["approval_id", "idempotency_key", "input_hash", "operation", "retry_after_ms", "field", "reason", "preview"]);
 export function formatMcpWriteError(err, correlationId = (isWriteSafetyError(err) && err.correlationId) || defaultGenerateId("corr")) {
-    const typed = isWriteSafetyError(err);
-    const details = typed && err.details
-        ? Object.fromEntries(Object.entries(err.details).filter(([key]) => PUBLIC_DETAILS.has(key)))
-        : {};
-    const error = typed
-        ? {
-            code: err.code, message: PUBLIC_MESSAGES[err.code], status: err.status, retryable: err.retryable,
-            ...(Object.keys(details).length > 0 ? { details } : {}),
-        }
+    const error = isWriteSafetyError(err)
+        ? publicWriteSafetyError(err)
         : { code: "handler_error", message: "Write execution failed.", retryable: false };
     const body = { ok: false, error: { ...error, correlation_id: correlationId } };
     return { isError: true, content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
@@ -66,14 +48,23 @@ export function formatMcpWriteOutcome(outcome) {
     return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
 }
 export function wrapMcpWriteTool(guard, options) {
-    const { operation = options.name, resolveScope, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
+    const { operation = options.name, resolveScope, resolveCorrelationId, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
     assertReceiptHooks(projectReceipt, resolveReceipt);
     const receiptHooks = projectReceipt === undefined ? {} : { projectReceipt, resolveReceipt };
     return async (args, extra) => {
-        const correlationId = defaultGenerateId("corr");
+        let correlationId = defaultGenerateId("corr");
         try {
             if (!isArgumentObject(args)) {
                 throw new WriteSafetyError("validation", "MCP write arguments must be an object.");
+            }
+            if (resolveCorrelationId) {
+                const resolved = resolveCorrelationId(extra);
+                if (resolved !== undefined) {
+                    if (resolved !== null && (typeof resolved === "object" || typeof resolved === "function") && typeof resolved.then === "function") {
+                        resolved.then(undefined, () => undefined);
+                    }
+                    correlationId = validateCorrelationId(resolved);
+                }
             }
             const rawDryRun = args["dry_run"];
             if (rawDryRun !== undefined && typeof rawDryRun !== "boolean") {

@@ -857,6 +857,33 @@ class AsyncGuardFailures(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(KeyboardInterrupt):
             guard.execute(**REQUEST, handler=lambda *_: "ok")
 
+    def test_reconcile_with_default_envelope_restores_replay(self):
+        for receipt, replays in (({"kind": "write_receipt", "version": 1, "value": {"refund": "re_1"}}, True), (None, False)):
+            store = MemoryStore()
+            guard = WriteGuard(store=store)
+
+            def fail(*_):
+                raise RuntimeError("timeout")
+
+            with self.assertRaises(WriteSafetyError) as unknown:
+                guard.execute(**REQUEST, handler=fail)
+            self.assertEqual(unknown.exception.code, "outcome_unknown")
+            stuck, = store.list_stuck()
+            self.assertTrue(store.reconcile(
+                scope=stuck.scope, operation=stuck.operation, idempotency_key=stuck.idempotency_key,
+                input_hash=stuck.input_hash, revision=stuck.revision, action="complete", receipt=receipt))
+            runs = []
+            handler = lambda *_: runs.append(1) or {"refund": "re_2"}  # noqa: E731
+            if replays:
+                outcome = guard.execute(**REQUEST, handler=handler)
+                self.assertTrue(outcome.replay)
+                self.assertEqual(outcome.result, {"refund": "re_1"})
+            else:
+                with self.assertRaises(WriteSafetyError) as unavailable:
+                    guard.execute(**REQUEST, handler=handler)
+                self.assertEqual(unavailable.exception.code, "replay_unavailable")
+            self.assertEqual(runs, [])
+
     def test_invalid_correlation_id_rejected(self):
         guard = WriteGuard(store=MemoryStore())
         for bad in ("", "   ", "x" * 201, 123):

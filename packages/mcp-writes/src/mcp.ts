@@ -2,10 +2,10 @@ import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/m
 import type { AnySchema, ShapeOutput, ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import type * as Zod3 from "zod/v3";
 import type * as Zod4 from "zod/v4";
-import { snapshotJson } from "./canonical.ts";
+import { snapshotJson, validateCorrelationId } from "./canonical.ts";
 import { WriteSafetyError, isWriteSafetyError } from "./errors.ts";
-import type { WriteSafetyErrorCode } from "./errors.ts";
-import { DEFAULT_SCOPE, defaultGenerateId, EXPIRED_RECEIPT_MESSAGE, assertReceiptHooks } from "./guard.ts";
+import { DEFAULT_SCOPE, defaultGenerateId, assertReceiptHooks } from "./guard.ts";
+import { publicWriteSafetyError } from "./public-error.ts";
 import type {
   ApprovalHook, DefaultWriteReceipt, HandlerWriteContext, ReceiptHooks, WriteContext, WriteGuard, WriteOutcome,
 } from "./types.ts";
@@ -69,6 +69,11 @@ export type SafeMcpWriteToolOptions<I, R, P = unknown, Receipt = DefaultWriteRec
     ttlMs?: number | undefined;
     spentKeyRetentionMs?: number | undefined;
     resolveScope?: ((args: Record<string, unknown>, extra: Extra) => Promise<string | null | undefined> | string | null | undefined) | undefined;
+    /**
+     * Reuse an upstream trace ID (for example a request header) as the correlation ID.
+     * Must be synchronous. Return undefined to fall back to a generated `corr_` ID. Values must be non-empty and at most 200 UTF-8 bytes.
+     */
+    resolveCorrelationId?: ((extra: Extra) => string | undefined) | undefined;
     parseInput?: ((args: Record<string, unknown>) => I) | undefined;
     preview?: ((input: I, ctx: WriteContext) => Promise<P> | P) | undefined;
     authorize?: ((input: I, ctx: WriteContext, extra: Extra) => Promise<boolean> | boolean) | undefined;
@@ -116,29 +121,9 @@ function stripEnvelopeFields(args: Record<string, unknown>): Record<string, unkn
   return Object.fromEntries(Object.entries(args).filter(([key]) => !Object.hasOwn(MCP_WRITE_ENVELOPE_PROPERTIES, key)));
 }
 
-const PUBLIC_MESSAGES: Record<WriteSafetyErrorCode, string> = {
-  validation: "The write arguments are invalid.",
-  forbidden: "This caller is not authorized to perform the write.",
-  conflict: "This idempotency_key was already used with different input.",
-  in_progress: "A write with this idempotency_key is in progress.",
-  expired: EXPIRED_RECEIPT_MESSAGE,
-  replay_unavailable: "The write may have run and its receipt is unavailable. Reconcile without writing again.",
-  outcome_unknown: "The write may have executed. Reconcile its outcome before retrying.",
-  approval_required: "This write requires human approval before execution.",
-  store_error: "The write store is unavailable. Retry with the same key and input when it recovers.",
-};
-const PUBLIC_DETAILS = new Set(["approval_id", "idempotency_key", "input_hash", "operation", "retry_after_ms", "field", "reason", "preview"]);
-
 export function formatMcpWriteError(err: unknown, correlationId: string = (isWriteSafetyError(err) && err.correlationId) || defaultGenerateId("corr")): McpToolResult {
-  const typed = isWriteSafetyError(err);
-  const details = typed && err.details
-    ? Object.fromEntries(Object.entries(err.details).filter(([key]) => PUBLIC_DETAILS.has(key)))
-    : {};
-  const error = typed
-    ? {
-        code: err.code, message: PUBLIC_MESSAGES[err.code], status: err.status, retryable: err.retryable,
-        ...(Object.keys(details).length > 0 ? { details } : {}),
-      }
+  const error = isWriteSafetyError(err)
+    ? publicWriteSafetyError(err)
     : { code: "handler_error", message: "Write execution failed.", retryable: false };
   const body = { ok: false, error: { ...error, correlation_id: correlationId } };
   return { isError: true, content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
@@ -156,14 +141,23 @@ export function formatMcpWriteOutcome<R, P, Receipt>(outcome: WriteOutcome<R, P,
 export function wrapMcpWriteTool<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>, Extra = unknown>(
   guard: WriteGuard, options: SafeMcpWriteToolOptions<I, R, P, Receipt, Extra>,
 ): McpToolCallback<Record<string, unknown>, Extra> {
-  const { operation = options.name, resolveScope, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
+  const { operation = options.name, resolveScope, resolveCorrelationId, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
   assertReceiptHooks(projectReceipt, resolveReceipt);
   const receiptHooks: ReceiptHooks<I, R, Receipt> = projectReceipt === undefined ? {} : { projectReceipt, resolveReceipt };
   return async (args: unknown, extra) => {
-    const correlationId = defaultGenerateId("corr");
+    let correlationId = defaultGenerateId("corr");
     try {
       if (!isArgumentObject(args)) {
         throw new WriteSafetyError("validation", "MCP write arguments must be an object.");
+      }
+      if (resolveCorrelationId) {
+        const resolved: unknown = resolveCorrelationId(extra);
+        if (resolved !== undefined) {
+          if (resolved !== null && (typeof resolved === "object" || typeof resolved === "function") && typeof (resolved as { then?: unknown }).then === "function") {
+            (resolved as PromiseLike<unknown>).then(undefined, () => undefined);
+          }
+          correlationId = validateCorrelationId(resolved);
+        }
       }
       const rawDryRun = args["dry_run"];
       if (rawDryRun !== undefined && typeof rawDryRun !== "boolean") {

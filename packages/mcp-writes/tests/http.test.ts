@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { createWriteGuard, WriteSafetyError } from "../src/index.ts";
+import { createWriteGuard, PreEffectError, WriteSafetyError } from "../src/index.ts";
 import { createMemoryStore } from "../src/stores/memory.ts";
 import { executeHttpWrite, extractIdempotencyKey, writeSafetyErrorResponse, writeSafetyErrorToHttp } from "../src/http.ts";
 
@@ -16,14 +16,39 @@ test("reads Web and Node headers, including combined duplicates", () => {
   }
 });
 
+test("HTTP errors expose only the public error boundary", () => {
+  const storeFailure = new WriteSafetyError("store_error", "Idempotency store complete failed.", {
+    details: { action: "complete" }, cause: new Error("db password=hunter2"),
+  });
+  const store = writeSafetyErrorToHttp(storeFailure, "corr");
+  expect(store.status).toBe(503);
+  expect(store.headers["X-Correlation-Id"]).toBe("corr");
+  expect(store.body).toEqual({ ok: false, error: {
+    code: "store_error", status: 503, retryable: true,
+    message: "The write store is unavailable. Retry with the same key and input when it recovers.",
+  } });
+
+  const preEffect = new PreEffectError("Card 4242 declined by internal fraud rule 17", {
+    details: { field: "card", internalRule: "fraud-17", sql: "select * from cards" },
+  });
+  const validation = writeSafetyErrorToHttp(preEffect);
+  expect(validation.body).toEqual({ ok: false, error: {
+    code: "validation", status: 400, retryable: false, message: "The write arguments are invalid.", details: { field: "card" },
+  } });
+  expect(JSON.stringify(validation)).not.toMatch(/4242|fraud|select/);
+});
+
 test("maps retry delays to whole seconds and serializes JSON", async () => {
-  const error = new WriteSafetyError("in_progress", "Wait", { details: { retry_after_ms: 1001 } });
+  const error = new WriteSafetyError("in_progress", "Wait", { details: { retry_after_ms: 1001, action: "claim" } });
   const response = writeSafetyErrorResponse(error, "corr");
   expect(response.status).toBe(409);
   expect(response.headers.get("retry-after")).toBe("2");
   expect(response.headers.get("x-correlation-id")).toBe("corr");
   expect(response.headers.get("content-type")).toContain("application/json");
-  expect(await response.json()).toEqual(error.toPayload());
+  expect(await response.json()).toEqual({ ok: false, error: {
+    code: "in_progress", status: 409, retryable: true,
+    message: "A write with this idempotency_key is in progress.", details: { retry_after_ms: 1001 },
+  } });
   expect(writeSafetyErrorToHttp(new Error("private")).body.error.code).toBe("handler_error");
 });
 
@@ -64,6 +89,7 @@ test("invalid correlation IDs cannot break HTTP response creation or start write
 test("handles invalid headers before execution and returns dry-run previews", async () => {
   const bad = await executeHttpWrite(guard(), { ...options, headers: { "idempotency-key": "a,b" } });
   expect(bad.status).toBe(400);
+  expect(bad.body).toMatchObject({ error: { code: "validation", details: { field: "idempotency_key" } } });
   expect(bad.headers["X-Correlation-Id"]).toBeTruthy();
   const preview = await executeHttpWrite(guard(), { ...options, headers: {}, dryRun: true, preview: () => "preview" });
   expect(preview.body).toBe("preview");

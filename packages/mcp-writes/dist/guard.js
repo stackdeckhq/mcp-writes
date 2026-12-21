@@ -1,10 +1,20 @@
-import { DEFAULT_JSON_BYTES, DEFAULT_JSON_NODES, canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateIdempotencyKey } from "./canonical.js";
+import { DEFAULT_JSON_BYTES, DEFAULT_JSON_NODES, canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateCorrelationId, validateIdempotencyKey } from "./canonical.js";
 import { isPreEffectError, WriteSafetyError, isWriteSafetyError } from "./errors.js";
 import { DEFAULT_TTL_MS, deadline, duration, retention } from "./time.js";
 const DEFAULT_LEASE_MS = 30_000;
 export const DEFAULT_SCOPE = "default";
 export const EXPIRED_RECEIPT_MESSAGE = "The write already completed and its replay receipt expired. " +
     "Check current state. Do not resend the write, even with a new idempotency key.";
+export const OUTCOME_UNKNOWN_MESSAGE = "The write may have executed. Stop automatic retries and do not retry with a new idempotency key. " +
+    "Reconcile its outcome first.";
+export const CONFLICT_MESSAGE = "This idempotency_key was already used with different input. " +
+    "Do not generate a new idempotency key without confirming the intended write.";
+const OUTCOME_UNKNOWN_REASONS = new Set(["lease_expired", "handler_failed", "lease_lost", "completion_failed"]);
+/** Only allowlisted reasons reach observers, so events never leak input, secrets or exception text. */
+function eventReason(error) {
+    const reason = error.code === "outcome_unknown" ? error.details?.["reason"] : undefined;
+    return typeof reason === "string" && OUTCOME_UNKNOWN_REASONS.has(reason) ? reason : undefined;
+}
 export function defaultGenerateId(prefix) {
     return `${prefix}_${globalThis.crypto.randomUUID().replaceAll("-", "")}`;
 }
@@ -52,7 +62,7 @@ async function completeWrite(store, input, clock, delays) {
     throw outcomeUnknown(leaseLost ? "lease_lost" : "completion_failed", cause);
 }
 function outcomeUnknown(reason, cause) {
-    return new WriteSafetyError("outcome_unknown", "The write may have executed. Reconcile its outcome before retrying.", {
+    return new WriteSafetyError("outcome_unknown", OUTCOME_UNKNOWN_MESSAGE, {
         cause,
         details: { reason },
     });
@@ -128,23 +138,14 @@ export function createWriteGuard(guardOptions) {
     return {
         snapshotInput,
         async execute(options) {
-            let correlationId;
-            if (options.correlationId === undefined) {
-                correlationId = generateId("corr");
-            }
-            else if (typeof options.correlationId === "string" && options.correlationId.trim().length > 0 && options.correlationId.length <= 200) {
-                correlationId = options.correlationId;
-            }
-            else {
-                throw new WriteSafetyError("validation", "correlationId must be a non-empty string of at most 200 characters.", {
-                    details: { field: "correlationId" },
-                });
-            }
+            const correlationId = options.correlationId === undefined
+                ? generateId("corr")
+                : validateCorrelationId(options.correlationId);
             const events = [];
             let metadata;
-            const record = (type) => {
+            const record = (type, reason) => {
                 if (onEvent && metadata)
-                    events.push({ ...metadata, type });
+                    events.push({ ...metadata, type, ...(reason !== undefined ? { reason } : {}) });
             };
             try {
                 const result = await run(options, correlationId, (fields) => { metadata = fields; }, record);
@@ -154,7 +155,7 @@ export function createWriteGuard(guardOptions) {
             catch (error) {
                 if (isWriteSafetyError(error)) {
                     error.correlationId = correlationId;
-                    record(error.code);
+                    record(error.code, eventReason(error));
                 }
                 throw error;
             }
@@ -228,7 +229,7 @@ export function createWriteGuard(guardOptions) {
         const claim = await runStoreCall("claim", () => store.claim({ ...owned, inputHash, nowMs, leaseMs }));
         if (claim.outcome !== "claimed") {
             if (claim.record.inputHash !== inputHash) {
-                throw new WriteSafetyError("conflict", "This idempotency_key was already used with different input.");
+                throw new WriteSafetyError("conflict", CONFLICT_MESSAGE);
             }
             const observedNow = claim.nowMs ?? localNow;
             if (claim.outcome === "in_progress") {

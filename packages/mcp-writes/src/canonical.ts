@@ -17,6 +17,23 @@ export function validateIdempotencyKey(value: unknown): string {
   return value;
 }
 
+/** Non-empty UTF-8 string of at most 200 bytes with no lone surrogates. */
+export function validateCorrelationId(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    value.trim().length === 0 ||
+    LONE_SURROGATE.test(value) ||
+    textEncoder.encode(value).length > 200
+  ) {
+    throw new WriteSafetyError(
+      "validation",
+      "correlationId must be a non-empty string of at most 200 UTF-8 bytes.",
+      { details: { field: "correlationId" } },
+    );
+  }
+  return value;
+}
+
 /** Compare two strings by Unicode code point order so JS, Python, and Rust agree. */
 export function compareCodePoints(left: string, right: string): number {
   let i = 0;

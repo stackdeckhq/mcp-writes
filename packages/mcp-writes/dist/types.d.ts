@@ -169,6 +169,11 @@ export interface WriteGuardEvent {
     readonly scope: string;
     readonly correlationId: string;
     readonly inputHash: string;
+    /**
+     * Why the outcome is unknown, set only on `outcome_unknown` events. One of `lease_expired`,
+     * `handler_failed`, `lease_lost` or `completion_failed`. Never carries input or exception text.
+     */
+    readonly reason?: string;
 }
 export interface WriteGuardOptions {
     maxInputBytes?: number;

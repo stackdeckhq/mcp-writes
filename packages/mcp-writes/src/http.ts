@@ -1,6 +1,7 @@
 import { isWriteSafetyError, WriteSafetyError } from "./errors.ts";
 import type { WriteSafetyErrorPayload } from "./errors.ts";
 import { defaultGenerateId } from "./guard.ts";
+import { publicWriteSafetyError } from "./public-error.ts";
 import type { DefaultWriteReceipt, ExecuteWriteOptions, ReceiptHooks, WriteGuard, WriteOutcome } from "./types.ts";
 
 export type HttpHeaders = Headers | Request | Record<string, string | string[] | undefined>;
@@ -13,6 +14,7 @@ export function extractIdempotencyKey(headers: HttpHeaders, headerName = "idempo
         .filter(([name]) => name.toLowerCase() === headerName.toLowerCase())
         .flatMap(([, value]) => value);
   // Fetch and Node may combine repeated fields into one comma-separated value.
+  // HTTP Idempotency-Key values therefore cannot contain commas.
   const keys = new Set(values.flatMap(value => value?.split(",") ?? []).map(key => key.trim()).filter(Boolean));
   if (keys.size > 1) {
     throw new WriteSafetyError("validation", "Provide a single idempotency key.", {
@@ -35,7 +37,7 @@ function validCorrelationId(value: unknown): value is string {
 
 export function writeSafetyErrorToHttp(error: unknown, correlationId?: string): HttpWriteError {
   const typed = isWriteSafetyError(error);
-  const body: WriteSafetyErrorPayload = typed ? error.toPayload() : {
+  const body: WriteSafetyErrorPayload = typed ? { ok: false, error: publicWriteSafetyError(error) } : {
     ok: false,
     error: { code: "handler_error", status: 500, retryable: false, message: "Write execution failed." },
   };
