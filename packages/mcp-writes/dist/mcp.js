@@ -1,6 +1,6 @@
 import { snapshotJson } from "./canonical.js";
 import { WriteSafetyError, isWriteSafetyError } from "./errors.js";
-import { DEFAULT_SCOPE, defaultGenerateId, EXPIRED_RECEIPT_MESSAGE, assertReceiptHooks } from "./guard.js";
+import { CONFLICT_MESSAGE, DEFAULT_SCOPE, defaultGenerateId, EXPIRED_RECEIPT_MESSAGE, OUTCOME_UNKNOWN_MESSAGE, assertReceiptHooks, } from "./guard.js";
 function isArgumentObject(args) {
     return typeof args === "object" && args !== null && !Array.isArray(args);
 }
@@ -34,11 +34,11 @@ function stripEnvelopeFields(args) {
 const PUBLIC_MESSAGES = {
     validation: "The write arguments are invalid.",
     forbidden: "This caller is not authorized to perform the write.",
-    conflict: "This idempotency_key was already used with different input.",
+    conflict: CONFLICT_MESSAGE,
     in_progress: "A write with this idempotency_key is in progress.",
     expired: EXPIRED_RECEIPT_MESSAGE,
     replay_unavailable: "The write may have run and its receipt is unavailable. Reconcile without writing again.",
-    outcome_unknown: "The write may have executed. Reconcile its outcome before retrying.",
+    outcome_unknown: OUTCOME_UNKNOWN_MESSAGE,
     approval_required: "This write requires human approval before execution.",
     store_error: "The write store is unavailable. Retry with the same key and input when it recovers.",
 };
@@ -66,14 +66,25 @@ export function formatMcpWriteOutcome(outcome) {
     return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
 }
 export function wrapMcpWriteTool(guard, options) {
-    const { operation = options.name, resolveScope, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
+    const { operation = options.name, resolveScope, resolveCorrelationId, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
     assertReceiptHooks(projectReceipt, resolveReceipt);
     const receiptHooks = projectReceipt === undefined ? {} : { projectReceipt, resolveReceipt };
     return async (args, extra) => {
-        const correlationId = defaultGenerateId("corr");
+        let correlationId = defaultGenerateId("corr");
         try {
             if (!isArgumentObject(args)) {
                 throw new WriteSafetyError("validation", "MCP write arguments must be an object.");
+            }
+            if (resolveCorrelationId) {
+                const resolved = await resolveCorrelationId(args, extra);
+                if (resolved !== undefined) {
+                    if (typeof resolved !== "string" || resolved.trim().length === 0 || resolved.length > 200) {
+                        throw new WriteSafetyError("validation", "correlationId must be a non-empty string of at most 200 characters.", {
+                            details: { field: "correlationId" },
+                        });
+                    }
+                    correlationId = resolved;
+                }
             }
             const rawDryRun = args["dry_run"];
             if (rawDryRun !== undefined && typeof rawDryRun !== "boolean") {

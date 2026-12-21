@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Strengthen the public `outcome_unknown` and `conflict` messages in all three languages. Both now tell an autonomous agent not to retry with a new idempotency key. Conformance vectors lock the text.
+- Rust now returns the same `conflict` message when the key is bound to different input while a claim is in progress.
+- Add `resolveCorrelationId` to the TypeScript MCP adapter and `resolve_correlation_id` to the Python adapter so a tool can reuse an upstream trace ID.
+- Add an optional `reason` to TypeScript and Python guard events. It is set only on `outcome_unknown`, from a fixed allowlist.
+- Document what the input hash sees after schema validation, why defaults must be deterministic, and how to change schemas safely while keys stay bound.
+
 ## 0.4.2 (2026-12-14)
 
 - Fix MySQL InnoDB lock-upgrade deadlocks (`ER_LOCK_DEADLOCK`) when concurrent caller-owned transactions claim or replay an active or completed key. Contended claims now read the committed row with `SELECT ... FOR SHARE` and only run `UPDATE` when a row is actually expired.

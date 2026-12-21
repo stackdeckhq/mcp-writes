@@ -145,7 +145,7 @@ test("wrapper treats __proto__ as data and keeps raw errors server-side", async 
   assert.ok(isWriteSafetyError(caught));
   assert.equal(caught.correlationId, correlation);
   assert.deepEqual(result.structuredContent?.["error"], {
-    code: "outcome_unknown", message: "The write may have executed. Reconcile its outcome before retrying.",
+    code: "outcome_unknown", message: "The write may have executed. Stop automatic retries and do not retry with a new idempotency key. Reconcile its outcome first.",
     status: 500, retryable: false, correlation_id: correlation, details: { reason: "handler_failed" },
   });
   assert.ok(!JSON.stringify(result).includes(error.message));

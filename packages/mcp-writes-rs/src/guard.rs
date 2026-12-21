@@ -91,12 +91,21 @@ fn replay_result(receipt: &JsonValue) -> Option<JsonValue> {
     }
 }
 
+const OUTCOME_UNKNOWN_MESSAGE: &str = concat!(
+    "The write may have executed. Stop automatic retries and do not retry with a new idempotency key. ",
+    "Reconcile its outcome first.",
+);
+const CONFLICT_MESSAGE: &str = concat!(
+    "This idempotency_key was already used with different input. ",
+    "Do not generate a new idempotency key without confirming the intended write.",
+);
+
 fn replay_unavailable() -> WriteSafetyError {
     WriteSafetyError::new(ErrorCode::ReplayUnavailable, "The write may have run and its receipt is unavailable. Reconcile without writing again.")
 }
 
 fn outcome_unknown(reason: &'static str) -> WriteSafetyError {
-    WriteSafetyError::new(ErrorCode::OutcomeUnknown, "The write may have executed. Reconcile its outcome before retrying.")
+    WriteSafetyError::new(ErrorCode::OutcomeUnknown, OUTCOME_UNKNOWN_MESSAGE)
         .with_reason(reason)
 }
 
@@ -334,7 +343,7 @@ impl<S: WriteStore> WriteGuard<S> {
         })? {
             ClaimResult::Existing { record, store_now_ms } => {
                 if record.input_hash != input_hash {
-                    return Err(WriteSafetyError::new(ErrorCode::Conflict, "This idempotency_key was already used with different input.").into());
+                    return Err(WriteSafetyError::new(ErrorCode::Conflict, CONFLICT_MESSAGE).into());
                 }
                 if record.replay_unavailable {
                     return Err(replay_unavailable().into());
@@ -351,7 +360,7 @@ impl<S: WriteStore> WriteGuard<S> {
             }
             ClaimResult::InProgress { record, store_now_ms } => {
                 if record.input_hash != input_hash {
-                    return Err(WriteSafetyError::new(ErrorCode::Conflict, "This idempotency_key is bound to different input.").into());
+                    return Err(WriteSafetyError::new(ErrorCode::Conflict, CONFLICT_MESSAGE).into());
                 }
                 if store_now_ms >= record.lease_expires_at_ms {
                     return Err(outcome_unknown("lease_expired").into());

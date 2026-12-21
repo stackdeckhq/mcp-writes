@@ -50,6 +50,14 @@ An application may supply extra server-controlled context through `bindingContex
 
 MCP tools use `name` as the operation unless an explicit `operation` is supplied. Both MCP adapters resolve scope before snapshotting the business payload. An unresolved scope from a resolver returns `forbidden` (403) even when the payload exceeds the configured limits. TypeScript also resolves scope before parsing. Untyped parser exceptions become `validation` (400). Typed exceptions keep their codes. The adapter calls `resolveBindingContext(input, extra)` or `resolve_binding_context(data, server_ctx)` with the business payload and server context. On replay it invokes `onReplay(result, input, writeContext, extra)` or `on_replay(result, data, write_ctx)` after receipt resolution. Python authorization and preview callbacks accept either `(data, write_ctx)` or `(data, write_ctx, server_ctx)` where `server_ctx` is injected only when the third positional parameter is required (no default value and not `*args`).
 
+### What the hash sees
+
+The hash covers the value the guard receives, not the raw text the agent sent. TypeScript `registerSafeWriteTool` without `parseInput` lets the MCP SDK validate arguments with the Zod `inputSchema` first. The guard then hashes the validated value, with defaults applied and unknown keys stripped. An omitted field and its explicit default value hash the same and replay cleanly. With `parseInput`, the guard hashes the value the parser returns. `wrapMcpWriteTool` without `parseInput` runs no schema. It hashes the raw arguments with only the envelope fields removed, so an omitted field and an explicit default hash differently. Python `safe_write_tool` hashes the bound function arguments after Python applies parameter defaults.
+
+Every default must be deterministic. A default such as `randomUUID()`, `uuid4()`, `new Date()` or `datetime.now()` changes the hash on every call. Each retry then returns `conflict` instead of a replay. Generate such values inside the handler, or derive them from the idempotency key or the provider key.
+
+A schema change can also change the hash of a retry. Adding a field with a default, changing a default, or changing how a field is parsed makes an in-flight retry from the old schema return `conflict`. Keys stay bound for the spent-key retention window. Within that window, use expand and contract deploys. First ship a schema that accepts both shapes and hashes them the same way. Remove the old shape only after the retention window has passed.
+
 Binding context is outside the MCP argument envelope. The tuple and provider key still use `scope`, `operation`, and `idempotency_key`. A valid retry must supply the same context as the original write. Adding, removing, or changing the context while the same tuple is bound returns `conflict`.
 
 - Objects require string keys and plain JSON values. Arrays require values at every index. The guard rejects custom serialization, accessors, undefined values, holes, and cycles. Business input may nest up to 128 array or object containers. The binding envelope is outside that limit.
@@ -118,11 +126,13 @@ The PostgreSQL adapter reads `receipt_json::text` and parses it once. SQL `NULL`
 
 TypeScript `onEvent` and Python `on_event` receive one `WriteGuardEvent` per transition after the input hash is available. The guard records `claim` on new ownership and `release` after successful release. It reports `dry_run`, `complete`, `replay` or the typed error code from section 6 as the final outcome. Callbacks run in order after the invocation settles, before returning to the caller. Exceptions are ignored. Use Python `execute_async` for awaitable observers.
 
-Events contain only `type`, `operation`, `scope`, `correlationId` and `inputHash` (snake case in Python). Use opaque identifiers without personal data or secrets. Events omit raw keys, input, intent, results, previews, receipts and exception details.
+Events contain only `type`, `operation`, `scope`, `correlationId`, `inputHash` and an optional `reason` (snake case in Python). An `outcome_unknown` event sets `reason` to one of `lease_expired`, `handler_failed`, `lease_lost` or `completion_failed`. Any other reason is dropped, and other event types omit it (`None` in Python). Use opaque identifiers without personal data or secrets. Events omit raw keys, input, intent, results, previews, receipts and exception details.
+
+Listeners fire only after the invocation settles, so an event never reports a write that is still running. The guard has no background timer. It observes an expired lease lazily, on the next call that uses the same key, and reports `outcome_unknown` with reason `lease_expired` on that call. The guard awaits each listener before it returns to the caller. Keep listeners fast: push events onto a queue or buffer and do slow I/O elsewhere, instead of awaiting a network call inside the listener.
 
 ## 6. Error behavior
 
-Each invocation accepts an optional `correlationId` (TypeScript) or `correlation_id` (Python and Rust). The guard generates an ID when omitted. Contexts, outcomes and guard errors carry the same ID. It does not participate in the hash, provider key or replay identity. MCP adapters allocate a fresh `corr_` ID at entry, including for malformed calls, and reuse it in the error hook and public `correlation_id`.
+Each invocation accepts an optional `correlationId` (TypeScript) or `correlation_id` (Python and Rust). The guard generates an ID when omitted. Contexts, outcomes and guard errors carry the same ID. It does not participate in the hash, provider key or replay identity. MCP adapters allocate a fresh `corr_` ID at entry, including for malformed calls, and reuse it in the error hook and public `correlation_id`. To join an upstream trace, pass `resolveCorrelationId(args, extra)` in TypeScript or `resolve_correlation_id(data, server_ctx)` in Python. It may return a value or a promise. A returned string replaces the generated ID. `undefined` or `None` keeps the generated ID. A value that is not a non-empty string of at most 200 characters returns `validation` under the generated ID. TypeScript receives the raw arguments, including envelope fields. Python receives the business payload without envelope fields. A sync Python tool requires a sync resolver.
 
 MCP adapters signal write errors with the protocol's tool error flag. The error content includes a stable message and correlation ID. The server-side error hook receives the exception, including its cause when the guard wraps a handler failure. Typed errors use `status` on the wire.
 
@@ -130,13 +140,15 @@ MCP adapters signal write errors with the protocol's tool error flag. The error 
 | --- | --- | --- | --- |
 | `validation` | 400 | false | The request is invalid. |
 | `forbidden` | 403 | false | The caller lacks access or a human declined the write. |
-| `conflict` | 409 | false | The tuple is bound to different input. |
+| `conflict` | 409 | false | The tuple is bound to different input. Do not generate a new idempotency key without confirming the intended write. |
 | `in_progress` | 409 | true | Wait and retry with the same key and input. |
 | `expired` | 409 | false | The write already completed and its replay receipt expired. Check current state. Do not resend the write, even with a new idempotency key. |
 | `replay_unavailable` | 409 | false | The write ran or may have run and its receipt cannot be replayed. Reconcile through a read. |
 | `approval_required` | 428 | false | Wait for approval and then retry with the same key and input. |
 | `store_error` | 503 | true | A store or approval coordination step failed before the handler ran. Retry with the same key and input after recovery. |
-| `outcome_unknown` | 500 | false | The write may have run. Reconcile with the provider or database before retrying. |
+| `outcome_unknown` | 500 | false | The write may have run. Stop automatic retries and do not retry with a new idempotency key. Reconcile with the provider or database first. |
+
+The public MCP messages for `outcome_unknown` and `conflict` address an autonomous agent directly. Both tell it not to mint a fresh idempotency key, because a new key would bypass the guard and could repeat a write that already ran. All three languages use the same text, locked by [conformance/write-guard.json](conformance/write-guard.json).
 
 An unexpected callback exception outside execution may reach the MCP caller as `handler_error` with a correlation ID and `retryable: false`. Data from exception messages stays server-side.
 

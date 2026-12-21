@@ -13,7 +13,7 @@
 | `conflict` | Keep the existing key tied to the original input. Verify any changed write with the user before creating a new key. |
 | `expired` | The write already completed and its replay receipt expired. Check current state. Do not resend the write, even with a new idempotency key. |
 | `replay_unavailable` | The write may have run. Retrieve its result through a read or ask for reconciliation. |
-| `outcome_unknown` | Stop automated writes for this operation. Check with the provider or database using the original key and share the correlation ID if reconciliation needs help. |
+| `outcome_unknown` | Stop automated writes for this operation. Do not retry with a new idempotency key. Check with the provider or database using the original key and share the correlation ID if reconciliation needs help. |
 | `approval_required` | Wait for the indicated approval. After approval, retry with the original key and input. |
 | `forbidden` | Stop. Send the caller through the normal access or human review process if appropriate. |
 | `store_error` | Wait for the store to recover. Retry with the same key and input. |

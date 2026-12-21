@@ -5,7 +5,9 @@ import type * as Zod4 from "zod/v4";
 import { snapshotJson } from "./canonical.ts";
 import { WriteSafetyError, isWriteSafetyError } from "./errors.ts";
 import type { WriteSafetyErrorCode } from "./errors.ts";
-import { DEFAULT_SCOPE, defaultGenerateId, EXPIRED_RECEIPT_MESSAGE, assertReceiptHooks } from "./guard.ts";
+import {
+  CONFLICT_MESSAGE, DEFAULT_SCOPE, defaultGenerateId, EXPIRED_RECEIPT_MESSAGE, OUTCOME_UNKNOWN_MESSAGE, assertReceiptHooks,
+} from "./guard.ts";
 import type {
   ApprovalHook, DefaultWriteReceipt, HandlerWriteContext, ReceiptHooks, WriteContext, WriteGuard, WriteOutcome,
 } from "./types.ts";
@@ -69,6 +71,11 @@ export type SafeMcpWriteToolOptions<I, R, P = unknown, Receipt = DefaultWriteRec
     ttlMs?: number | undefined;
     spentKeyRetentionMs?: number | undefined;
     resolveScope?: ((args: Record<string, unknown>, extra: Extra) => Promise<string | null | undefined> | string | null | undefined) | undefined;
+    /**
+     * Reuse an upstream trace ID (for example a request header) as the correlation ID.
+     * Return undefined to fall back to a generated `corr_` ID. Values must be non-empty and at most 200 characters.
+     */
+    resolveCorrelationId?: ((args: Record<string, unknown>, extra: Extra) => Promise<string | undefined> | string | undefined) | undefined;
     parseInput?: ((args: Record<string, unknown>) => I) | undefined;
     preview?: ((input: I, ctx: WriteContext) => Promise<P> | P) | undefined;
     authorize?: ((input: I, ctx: WriteContext, extra: Extra) => Promise<boolean> | boolean) | undefined;
@@ -119,11 +126,11 @@ function stripEnvelopeFields(args: Record<string, unknown>): Record<string, unkn
 const PUBLIC_MESSAGES: Record<WriteSafetyErrorCode, string> = {
   validation: "The write arguments are invalid.",
   forbidden: "This caller is not authorized to perform the write.",
-  conflict: "This idempotency_key was already used with different input.",
+  conflict: CONFLICT_MESSAGE,
   in_progress: "A write with this idempotency_key is in progress.",
   expired: EXPIRED_RECEIPT_MESSAGE,
   replay_unavailable: "The write may have run and its receipt is unavailable. Reconcile without writing again.",
-  outcome_unknown: "The write may have executed. Reconcile its outcome before retrying.",
+  outcome_unknown: OUTCOME_UNKNOWN_MESSAGE,
   approval_required: "This write requires human approval before execution.",
   store_error: "The write store is unavailable. Retry with the same key and input when it recovers.",
 };
@@ -156,14 +163,25 @@ export function formatMcpWriteOutcome<R, P, Receipt>(outcome: WriteOutcome<R, P,
 export function wrapMcpWriteTool<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>, Extra = unknown>(
   guard: WriteGuard, options: SafeMcpWriteToolOptions<I, R, P, Receipt, Extra>,
 ): McpToolCallback<Record<string, unknown>, Extra> {
-  const { operation = options.name, resolveScope, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
+  const { operation = options.name, resolveScope, resolveCorrelationId, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
   assertReceiptHooks(projectReceipt, resolveReceipt);
   const receiptHooks: ReceiptHooks<I, R, Receipt> = projectReceipt === undefined ? {} : { projectReceipt, resolveReceipt };
   return async (args: unknown, extra) => {
-    const correlationId = defaultGenerateId("corr");
+    let correlationId = defaultGenerateId("corr");
     try {
       if (!isArgumentObject(args)) {
         throw new WriteSafetyError("validation", "MCP write arguments must be an object.");
+      }
+      if (resolveCorrelationId) {
+        const resolved: unknown = await resolveCorrelationId(args, extra);
+        if (resolved !== undefined) {
+          if (typeof resolved !== "string" || resolved.trim().length === 0 || resolved.length > 200) {
+            throw new WriteSafetyError("validation", "correlationId must be a non-empty string of at most 200 characters.", {
+              details: { field: "correlationId" },
+            });
+          }
+          correlationId = resolved;
+        }
       }
       const rawDryRun = args["dry_run"];
       if (rawDryRun !== undefined && typeof rawDryRun !== "boolean") {

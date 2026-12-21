@@ -20,12 +20,12 @@
         {
           "atMs": 12, "operation": "ship", "scope": "tenant", "idempotencyKey": "bound",
           "input": {"id": 7}, "bindingContext": null,
-          "expect": {"ok": false, "errorCode": "conflict", "retryable": false}
+          "expect": {"ok": false, "errorCode": "conflict", "retryable": false, "errorMessage": "This idempotency_key was already used with different input. Do not generate a new idempotency key without confirming the intended write."}
         },
         {
           "atMs": 13, "operation": "ship", "scope": "tenant", "idempotencyKey": "bound",
           "input": {"id": 7},
-          "expect": {"ok": false, "errorCode": "conflict", "retryable": false}
+          "expect": {"ok": false, "errorCode": "conflict", "retryable": false, "errorMessage": "This idempotency_key was already used with different input. Do not generate a new idempotency key without confirming the intended write."}
         }
       ]
     },
@@ -78,7 +78,7 @@
           "idempotencyKey": "refund-002",
           "input": { "invoiceId": "inv_1", "cents": 9900 },
           "handlerResult": { "refundId": "re_bad" },
-          "expect": { "ok": false, "errorCode": "conflict", "retryable": false }
+          "expect": { "ok": false, "errorCode": "conflict", "retryable": false, "errorMessage": "This idempotency_key was already used with different input. Do not generate a new idempotency key without confirming the intended write." }
         }
       ],
       "expectHandlerCalls": 1
@@ -249,7 +249,7 @@
           "idempotencyKey": "flaky-001",
           "input": { "cents": 300 },
           "handlerThrows": "stripe 503",
-          "expect": { "ok": false, "errorCode": "outcome_unknown", "retryable": false }
+          "expect": { "ok": false, "errorCode": "outcome_unknown", "retryable": false, "errorMessage": "The write may have executed. Stop automatic retries and do not retry with a new idempotency key. Reconcile its outcome first." }
         },
         {
           "atMs": 700000000,
