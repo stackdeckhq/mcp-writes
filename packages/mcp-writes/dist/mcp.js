@@ -65,6 +65,20 @@ export function formatMcpWriteOutcome(outcome) {
     };
     return { content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
 }
+const isThenable = (value) => value !== null && (typeof value === "object" || typeof value === "function")
+    && typeof value.then === "function";
+function parseAndSnapshotInput(guard, args, parseInput) {
+    let parsed;
+    try {
+        parsed = parseInput ? parseInput(args) : stripEnvelopeFields(args);
+    }
+    catch (cause) {
+        if (isWriteSafetyError(cause))
+            throw cause;
+        throw new WriteSafetyError("validation", "Invalid write input.", { cause });
+    }
+    return guard.snapshotInput ? guard.snapshotInput(parsed) : snapshotJson(parsed);
+}
 export function wrapMcpWriteTool(guard, options) {
     const { operation = options.name, resolveScope, resolveCorrelationId, resolveBindingContext, onReplay, parseInput, authorize, handler, onError, projectReceipt, resolveReceipt } = options;
     assertReceiptHooks(projectReceipt, resolveReceipt);
@@ -79,10 +93,37 @@ export function wrapMcpWriteTool(guard, options) {
             const rawDryRun = args["dry_run"];
             const rawKey = args["idempotency_key"];
             const rawIntent = args["intent"];
+            const envelopeTypesValid = (rawDryRun === undefined || typeof rawDryRun === "boolean")
+                && (rawKey === undefined || typeof rawKey === "string")
+                && (rawIntent === undefined || typeof rawIntent === "string");
+            const staticScope = resolveScope
+                ? undefined
+                : options.scope ?? (options.allowDefaultScope === true ? DEFAULT_SCOPE : undefined);
+            let snapshotted = false;
+            let input;
+            let deferredInputError;
+            let hasDeferredInputError = false;
             if (resolveCorrelationId) {
-                const resolved = await resolveCorrelationId(args, extra);
-                if (resolved !== undefined) {
-                    correlationId = validateCorrelationId(resolved);
+                const resolvedOrPromise = resolveCorrelationId(args, extra);
+                if (isThenable(resolvedOrPromise)) {
+                    // Snapshot static-scope inputs before yielding so caller mutation cannot alter payload mid-await.
+                    if (envelopeTypesValid && typeof staticScope === "string" && staticScope.trim() !== "") {
+                        try {
+                            input = parseAndSnapshotInput(guard, args, parseInput);
+                            snapshotted = true;
+                        }
+                        catch (error) {
+                            deferredInputError = error;
+                            hasDeferredInputError = true;
+                        }
+                    }
+                    const resolved = await resolvedOrPromise;
+                    if (resolved !== undefined) {
+                        correlationId = validateCorrelationId(resolved);
+                    }
+                }
+                else if (resolvedOrPromise !== undefined) {
+                    correlationId = validateCorrelationId(resolvedOrPromise);
                 }
             }
             if (rawDryRun !== undefined && typeof rawDryRun !== "boolean") {
@@ -94,21 +135,23 @@ export function wrapMcpWriteTool(guard, options) {
             if (rawIntent !== undefined && typeof rawIntent !== "string") {
                 throw new WriteSafetyError("validation", "intent must be a string.", { details: { field: "intent" } });
             }
-            const scope = resolveScope ? await resolveScope(args, extra)
-                : options.scope ?? (options.allowDefaultScope === true ? DEFAULT_SCOPE : undefined);
+            let scope;
+            if (resolveScope) {
+                const scopeOrPromise = resolveScope(args, extra);
+                scope = isThenable(scopeOrPromise) ? await scopeOrPromise : scopeOrPromise;
+            }
+            else {
+                scope = staticScope;
+            }
             if (typeof scope !== "string" || scope.trim() === "") {
                 throw new WriteSafetyError(resolveScope ? "forbidden" : "validation", "A non-empty scope is required.", { details: { field: "scope" } });
             }
-            let parsed;
-            try {
-                parsed = parseInput ? parseInput(args) : stripEnvelopeFields(args);
+            if (hasDeferredInputError) {
+                throw deferredInputError;
             }
-            catch (cause) {
-                if (isWriteSafetyError(cause))
-                    throw cause;
-                throw new WriteSafetyError("validation", "Invalid write input.", { cause });
+            if (!snapshotted) {
+                input = parseAndSnapshotInput(guard, args, parseInput);
             }
-            const input = guard.snapshotInput ? guard.snapshotInput(parsed) : snapshotJson(parsed);
             return formatMcpWriteOutcome(await guard.execute({
                 ...receiptHooks, operation, scope, correlationId, idempotencyKey: rawKey, dryRun: rawDryRun, intent: rawIntent, input,
                 leaseMs: options.leaseMs, ttlMs: options.ttlMs, spentKeyRetentionMs: options.spentKeyRetentionMs,
