@@ -60,7 +60,10 @@ class RetryGuidance(unittest.TestCase):
         self.assertEqual(seen, ["trace-123"])
         trace = None
         self.assertRegex(write(value=1, idempotency_key="k")["correlation_id"], r"^corr_[0-9a-f]{32}$")
-        for invalid in ("", "   ", "x" * 201, 42):
+        max_utf8 = "😀" * 50
+        trace = max_utf8
+        self.assertEqual(write(value=1, idempotency_key="k")["correlation_id"], max_utf8)
+        for invalid in ("", "   ", "x" * 201, "😀" * 51, "\ud800", 42):
             trace = invalid
             with self.subTest(trace=invalid), self.assertRaises(Exception) as raised:
                 write(value=1, idempotency_key="k")

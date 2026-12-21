@@ -81,7 +81,10 @@ test("resolveCorrelationId reuses upstream trace IDs and validates them", async 
   assert.match(String(fallback.structuredContent?.["correlation_id"]), /^corr_[a-f\d]{32}$/);
   const failed = errorOf(await call({}, { trace: "trace-err" }));
   assert.deepEqual([failed.code, failed.correlation_id], ["validation", "trace-err"]);
-  for (const trace of ["", "   ", "x".repeat(201), 42]) {
+  const maxUtf8 = "😀".repeat(50);
+  const okUtf8 = await call({ idempotency_key: "k" }, { trace: maxUtf8 });
+  assert.equal(okUtf8.structuredContent?.["correlation_id"], maxUtf8);
+  for (const trace of ["", "   ", "x".repeat(201), "😀".repeat(51), "\uD800", 42]) {
     const invalid = errorOf(await call({ idempotency_key: "k" }, { trace }));
     assert.equal(invalid.code, "validation");
     assert.deepEqual(invalid.details, { field: "correlationId" });
@@ -89,6 +92,24 @@ test("resolveCorrelationId reuses upstream trace IDs and validates them", async 
     assert.equal(errors.at(-1), invalid.correlation_id);
   }
   assert.deepEqual(seen, ["trace-123"]);
+});
+
+test("wrapMcpWriteTool captures write envelope before awaiting resolveCorrelationId", async () => {
+  const guard = createWriteGuard({ store: createMemoryStore() });
+  let writes = 0;
+  const call = wrapMcpWriteTool(guard, {
+    name: "op", scope: "tenant",
+    resolveCorrelationId: () => "trace-sync",
+    preview: () => ({ safe: true }),
+    handler: () => { writes += 1; return true; },
+  });
+  const args: Record<string, unknown> = { dry_run: true, idempotency_key: "k" };
+  const pending = call(args, {});
+  args["dry_run"] = false;
+  const result = await pending;
+  assert.equal(result.structuredContent?.["dry_run"], true);
+  assert.equal(result.structuredContent["correlation_id"], "trace-sync");
+  assert.equal(writes, 0);
 });
 
 test("onEvent carries only allowlisted outcome_unknown reasons", async () => {

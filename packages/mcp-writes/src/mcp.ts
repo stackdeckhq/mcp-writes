@@ -2,7 +2,7 @@ import type { McpServer, ToolCallback } from "@modelcontextprotocol/sdk/server/m
 import type { AnySchema, ShapeOutput, ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import type * as Zod3 from "zod/v3";
 import type * as Zod4 from "zod/v4";
-import { snapshotJson } from "./canonical.ts";
+import { snapshotJson, validateCorrelationId } from "./canonical.ts";
 import { WriteSafetyError, isWriteSafetyError } from "./errors.ts";
 import type { WriteSafetyErrorCode } from "./errors.ts";
 import {
@@ -73,7 +73,7 @@ export type SafeMcpWriteToolOptions<I, R, P = unknown, Receipt = DefaultWriteRec
     resolveScope?: ((args: Record<string, unknown>, extra: Extra) => Promise<string | null | undefined> | string | null | undefined) | undefined;
     /**
      * Reuse an upstream trace ID (for example a request header) as the correlation ID.
-     * Return undefined to fall back to a generated `corr_` ID. Values must be non-empty and at most 200 characters.
+     * Return undefined to fall back to a generated `corr_` ID. Values must be non-empty and at most 200 UTF-8 bytes.
      */
     resolveCorrelationId?: ((args: Record<string, unknown>, extra: Extra) => Promise<string | undefined> | string | undefined) | undefined;
     parseInput?: ((args: Record<string, unknown>) => I) | undefined;
@@ -172,26 +172,22 @@ export function wrapMcpWriteTool<I, R, P = unknown, Receipt = DefaultWriteReceip
       if (!isArgumentObject(args)) {
         throw new WriteSafetyError("validation", "MCP write arguments must be an object.");
       }
+      // Capture envelope fields synchronously before any await so caller mutation cannot flip dry_run or keys.
+      const rawDryRun = args["dry_run"];
+      const rawKey = args["idempotency_key"];
+      const rawIntent = args["intent"];
       if (resolveCorrelationId) {
         const resolved: unknown = await resolveCorrelationId(args, extra);
         if (resolved !== undefined) {
-          if (typeof resolved !== "string" || resolved.trim().length === 0 || resolved.length > 200) {
-            throw new WriteSafetyError("validation", "correlationId must be a non-empty string of at most 200 characters.", {
-              details: { field: "correlationId" },
-            });
-          }
-          correlationId = resolved;
+          correlationId = validateCorrelationId(resolved);
         }
       }
-      const rawDryRun = args["dry_run"];
       if (rawDryRun !== undefined && typeof rawDryRun !== "boolean") {
         throw new WriteSafetyError("validation", "dry_run must be a boolean.", { details: { field: "dry_run" } });
       }
-      const rawKey = args["idempotency_key"];
       if (rawKey !== undefined && typeof rawKey !== "string") {
         throw new WriteSafetyError("validation", "idempotency_key must be a string.", { details: { field: "idempotency_key" } });
       }
-      const rawIntent = args["intent"];
       if (rawIntent !== undefined && typeof rawIntent !== "string") {
         throw new WriteSafetyError("validation", "intent must be a string.", { details: { field: "intent" } });
       }

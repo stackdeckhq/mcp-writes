@@ -382,12 +382,12 @@ class WriteGuard:
                 scope: str | None, **options: Any) -> Generator[Any, Any, WriteOutcome]:
         if correlation_id is None:
             cid = self._generate_id("corr")
-        elif isinstance(correlation_id, str) and correlation_id.strip() and len(correlation_id) <= 200:
+        elif _is_valid_correlation_id(correlation_id):
             cid = correlation_id
         else:
             raise WriteSafetyError(
                 "validation",
-                "correlation_id must be a non-empty string of at most 200 characters.",
+                "correlation_id must be a non-empty string of at most 200 bytes.",
                 details={"field": "correlation_id"},
             )
         if scope is None and self._allow_default_scope is True:
@@ -693,15 +693,24 @@ def _tool_result(outcome: WriteOutcome) -> dict[str, Any]:
                 **({"preview": outcome.preview} if outcome.dry_run else {"result": outcome.result}))
 
 
+def _is_valid_correlation_id(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        return len(value.encode("utf-8")) <= 200
+    except UnicodeEncodeError:
+        return False
+
+
 def _resolved_correlation(value: Any, fallback: str) -> str:
     """Use an upstream trace ID when given; None keeps the generated corr_ ID."""
     if value is None:
         return fallback
-    if isinstance(value, str) and value.strip() and len(value) <= 200:
+    if _is_valid_correlation_id(value):
         return value
     raise WriteSafetyError(
         "validation",
-        "correlation_id must be a non-empty string of at most 200 characters.",
+        "correlation_id must be a non-empty string of at most 200 bytes.",
         details={"field": "correlation_id"},
     )
 

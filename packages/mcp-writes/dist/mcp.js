@@ -1,4 +1,4 @@
-import { snapshotJson } from "./canonical.js";
+import { snapshotJson, validateCorrelationId } from "./canonical.js";
 import { WriteSafetyError, isWriteSafetyError } from "./errors.js";
 import { CONFLICT_MESSAGE, DEFAULT_SCOPE, defaultGenerateId, EXPIRED_RECEIPT_MESSAGE, OUTCOME_UNKNOWN_MESSAGE, assertReceiptHooks, } from "./guard.js";
 function isArgumentObject(args) {
@@ -75,26 +75,22 @@ export function wrapMcpWriteTool(guard, options) {
             if (!isArgumentObject(args)) {
                 throw new WriteSafetyError("validation", "MCP write arguments must be an object.");
             }
+            // Capture envelope fields synchronously before any await so caller mutation cannot flip dry_run or keys.
+            const rawDryRun = args["dry_run"];
+            const rawKey = args["idempotency_key"];
+            const rawIntent = args["intent"];
             if (resolveCorrelationId) {
                 const resolved = await resolveCorrelationId(args, extra);
                 if (resolved !== undefined) {
-                    if (typeof resolved !== "string" || resolved.trim().length === 0 || resolved.length > 200) {
-                        throw new WriteSafetyError("validation", "correlationId must be a non-empty string of at most 200 characters.", {
-                            details: { field: "correlationId" },
-                        });
-                    }
-                    correlationId = resolved;
+                    correlationId = validateCorrelationId(resolved);
                 }
             }
-            const rawDryRun = args["dry_run"];
             if (rawDryRun !== undefined && typeof rawDryRun !== "boolean") {
                 throw new WriteSafetyError("validation", "dry_run must be a boolean.", { details: { field: "dry_run" } });
             }
-            const rawKey = args["idempotency_key"];
             if (rawKey !== undefined && typeof rawKey !== "string") {
                 throw new WriteSafetyError("validation", "idempotency_key must be a string.", { details: { field: "idempotency_key" } });
             }
-            const rawIntent = args["intent"];
             if (rawIntent !== undefined && typeof rawIntent !== "string") {
                 throw new WriteSafetyError("validation", "intent must be a string.", { details: { field: "intent" } });
             }

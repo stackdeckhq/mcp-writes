@@ -56,7 +56,7 @@ export type SafeMcpWriteToolOptions<I, R, P = unknown, Receipt = DefaultWriteRec
     resolveScope?: ((args: Record<string, unknown>, extra: Extra) => Promise<string | null | undefined> | string | null | undefined) | undefined;
     /**
      * Reuse an upstream trace ID (for example a request header) as the correlation ID.
-     * Return undefined to fall back to a generated `corr_` ID. Values must be non-empty and at most 200 characters.
+     * Return undefined to fall back to a generated `corr_` ID. Values must be non-empty and at most 200 UTF-8 bytes.
      */
     resolveCorrelationId?: ((args: Record<string, unknown>, extra: Extra) => Promise<string | undefined> | string | undefined) | undefined;
     parseInput?: ((args: Record<string, unknown>) => I) | undefined;

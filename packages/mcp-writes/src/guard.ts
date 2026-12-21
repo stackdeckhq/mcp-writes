@@ -1,4 +1,4 @@
-import { DEFAULT_JSON_BYTES, DEFAULT_JSON_NODES, canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateIdempotencyKey } from "./canonical.ts";
+import { DEFAULT_JSON_BYTES, DEFAULT_JSON_NODES, canonicalJson, hashCanonicalJson, hashSnapshot, snapshotJson, validateCorrelationId, validateIdempotencyKey } from "./canonical.ts";
 import { isPreEffectError, WriteSafetyError, isWriteSafetyError } from "./errors.ts";
 import { DEFAULT_TTL_MS, deadline, duration, retention } from "./time.ts";
 import type {
@@ -169,16 +169,9 @@ export function createWriteGuard(guardOptions: WriteGuardOptions): WriteGuard {
     async execute<I, R, P = unknown, Receipt = DefaultWriteReceipt<R>>(
       options: ExecuteWriteOptions<I, R, P, Receipt>,
     ): Promise<WriteOutcome<R, P, Receipt>> {
-      let correlationId: string;
-      if (options.correlationId === undefined) {
-        correlationId = generateId("corr");
-      } else if (typeof options.correlationId === "string" && options.correlationId.trim().length > 0 && options.correlationId.length <= 200) {
-        correlationId = options.correlationId;
-      } else {
-        throw new WriteSafetyError("validation", "correlationId must be a non-empty string of at most 200 characters.", {
-          details: { field: "correlationId" },
-        });
-      }
+      const correlationId = options.correlationId === undefined
+        ? generateId("corr")
+        : validateCorrelationId(options.correlationId);
       const events: WriteGuardEvent[] = [];
       let metadata: Omit<WriteGuardEvent, "type"> | undefined;
       const record = (type: WriteGuardEvent["type"], reason?: string) => {
