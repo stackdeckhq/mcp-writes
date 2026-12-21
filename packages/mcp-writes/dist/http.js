@@ -1,5 +1,6 @@
 import { isWriteSafetyError, WriteSafetyError } from "./errors.js";
 import { defaultGenerateId } from "./guard.js";
+import { publicWriteSafetyError } from "./public-error.js";
 export function extractIdempotencyKey(headers, headerName = "idempotency-key") {
     const source = headers instanceof Request ? headers.headers : headers;
     const values = source instanceof Headers
@@ -7,8 +8,9 @@ export function extractIdempotencyKey(headers, headerName = "idempotency-key") {
         : Object.entries(source)
             .filter(([name]) => name.toLowerCase() === headerName.toLowerCase())
             .flatMap(([, value]) => value);
-    // Fetch and Node may combine repeated fields into one comma-separated value.
-    const keys = new Set(values.flatMap(value => value?.split(",") ?? []).map(key => key.trim()).filter(Boolean));
+    // Fetch Headers and Node join repeated fields with ", ". Keys never contain whitespace,
+    // so only a comma followed by whitespace separates values and a bare comma stays in the key.
+    const keys = new Set(values.flatMap(value => value?.split(/,[ \t]+/) ?? []).map(key => key.trim()).filter(Boolean));
     if (keys.size > 1) {
         throw new WriteSafetyError("validation", "Provide a single idempotency key.", {
             details: { field: "idempotency_key" },
@@ -21,7 +23,7 @@ function validCorrelationId(value) {
 }
 export function writeSafetyErrorToHttp(error, correlationId) {
     const typed = isWriteSafetyError(error);
-    const body = typed ? error.toPayload() : {
+    const body = typed ? { ok: false, error: publicWriteSafetyError(error) } : {
         ok: false,
         error: { code: "handler_error", status: 500, retryable: false, message: "Write execution failed." },
     };

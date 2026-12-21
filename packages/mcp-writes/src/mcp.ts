@@ -4,10 +4,8 @@ import type * as Zod3 from "zod/v3";
 import type * as Zod4 from "zod/v4";
 import { snapshotJson, validateCorrelationId } from "./canonical.ts";
 import { WriteSafetyError, isWriteSafetyError } from "./errors.ts";
-import type { WriteSafetyErrorCode } from "./errors.ts";
-import {
-  CONFLICT_MESSAGE, DEFAULT_SCOPE, defaultGenerateId, EXPIRED_RECEIPT_MESSAGE, OUTCOME_UNKNOWN_MESSAGE, assertReceiptHooks,
-} from "./guard.ts";
+import { DEFAULT_SCOPE, defaultGenerateId, assertReceiptHooks } from "./guard.ts";
+import { publicWriteSafetyError } from "./public-error.ts";
 import type {
   ApprovalHook, DefaultWriteReceipt, HandlerWriteContext, ReceiptHooks, WriteContext, WriteGuard, WriteOutcome,
 } from "./types.ts";
@@ -123,29 +121,9 @@ function stripEnvelopeFields(args: Record<string, unknown>): Record<string, unkn
   return Object.fromEntries(Object.entries(args).filter(([key]) => !Object.hasOwn(MCP_WRITE_ENVELOPE_PROPERTIES, key)));
 }
 
-const PUBLIC_MESSAGES: Record<WriteSafetyErrorCode, string> = {
-  validation: "The write arguments are invalid.",
-  forbidden: "This caller is not authorized to perform the write.",
-  conflict: CONFLICT_MESSAGE,
-  in_progress: "A write with this idempotency_key is in progress.",
-  expired: EXPIRED_RECEIPT_MESSAGE,
-  replay_unavailable: "The write may have run and its receipt is unavailable. Reconcile without writing again.",
-  outcome_unknown: OUTCOME_UNKNOWN_MESSAGE,
-  approval_required: "This write requires human approval before execution.",
-  store_error: "The write store is unavailable. Retry with the same key and input when it recovers.",
-};
-const PUBLIC_DETAILS = new Set(["approval_id", "idempotency_key", "input_hash", "operation", "retry_after_ms", "field", "reason", "preview"]);
-
 export function formatMcpWriteError(err: unknown, correlationId: string = (isWriteSafetyError(err) && err.correlationId) || defaultGenerateId("corr")): McpToolResult {
-  const typed = isWriteSafetyError(err);
-  const details = typed && err.details
-    ? Object.fromEntries(Object.entries(err.details).filter(([key]) => PUBLIC_DETAILS.has(key)))
-    : {};
-  const error = typed
-    ? {
-        code: err.code, message: PUBLIC_MESSAGES[err.code], status: err.status, retryable: err.retryable,
-        ...(Object.keys(details).length > 0 ? { details } : {}),
-      }
+  const error = isWriteSafetyError(err)
+    ? publicWriteSafetyError(err)
     : { code: "handler_error", message: "Write execution failed.", retryable: false };
   const body = { ok: false, error: { ...error, correlation_id: correlationId } };
   return { isError: true, content: [{ type: "text", text: JSON.stringify(body) }], structuredContent: body };
