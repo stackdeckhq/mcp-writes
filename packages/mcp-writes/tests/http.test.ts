@@ -115,3 +115,19 @@ test("handles invalid headers before execution and returns dry-run previews", as
   const preview = await executeHttpWrite(guard(), { ...options, headers: {}, dryRun: true, preview: () => "preview" });
   expect(preview.body).toBe("preview");
 });
+
+test("raw header records and Fetch Headers resolve the same key so one retry never runs twice", async () => {
+  for (const raw of ["order,42, ", " order,42,\t", "order,42,  "]) {
+    const fetchHeaders = new Headers({ "Idempotency-Key": raw });
+    const fromRecord = extractIdempotencyKey({ "idempotency-key": raw });
+    const fromArray = extractIdempotencyKey({ "idempotency-key": [raw] });
+    expect(fromRecord).toBe(extractIdempotencyKey(fetchHeaders));
+    expect(fromArray).toBe(fromRecord);
+    const shared = guard();
+    let runs = 0;
+    const handler = () => ({ id: ++runs });
+    await executeHttpWrite(shared, { ...options, handler, headers: { "idempotency-key": raw } });
+    await executeHttpWrite(shared, { ...options, handler, headers: fetchHeaders });
+    expect(runs).toBe(1);
+  }
+});

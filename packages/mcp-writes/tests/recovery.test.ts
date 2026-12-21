@@ -3,6 +3,7 @@ import { test } from "vitest";
 import { createWriteGuard, isWriteSafetyError, WriteSafetyError } from "../src/index.ts";
 import type { DefaultWriteReceipt } from "../src/index.ts";
 import { createMemoryStore } from "../src/stores/memory.ts";
+import { DEFAULT_SPENT_KEY_RETENTION_MS, DEFAULT_TTL_MS } from "../src/time.ts";
 
 const recovery = { operation: "op", scope: "tenant", input: "private", idempotencyKey: "key", handler: () => true };
 
@@ -108,4 +109,31 @@ test("recovery: a placeholder receipt keeps the key spent but replay stays unava
   const { guard, call, complete } = await strandedWrite("placeholder");
   assert.equal((await complete(null)).updated, true);
   await assert.rejects(guard.execute({ ...call, handler: () => assert.fail("must not run") }), { code: "replay_unavailable" });
+});
+
+test("recovery: a placeholder receipt follows the receipt TTL, then expires, then frees the key after retention", async () => {
+  let now = 1_000;
+  const store = createMemoryStore();
+  const guard = createWriteGuard({ store, clock: () => now });
+  const call = { ...recovery, idempotencyKey: "placeholder-lifecycle" };
+  await assert.rejects(guard.execute({ ...call, handler: () => { throw new Error("timeout"); } }), { code: "outcome_unknown" });
+  const [stuck] = await store.listStuck({ scope: "tenant", operation: "op", nowMs: now });
+  assert.ok(stuck);
+  const { scope, operation, inputHash, revision } = stuck;
+  const reconciledAt = now;
+  assert.equal((await store.reconcile({
+    action: "complete", scope, operation, idempotencyKey: call.idempotencyKey, inputHash, revision, receipt: null, nowMs: reconciledAt,
+  })).updated, true);
+  let runs = 0;
+  const retry = () => guard.execute({ ...call, handler: () => { runs++; return true; } });
+  now = reconciledAt + DEFAULT_TTL_MS - 1;
+  await assert.rejects(retry(), { code: "replay_unavailable" });
+  now = reconciledAt + DEFAULT_TTL_MS;
+  await assert.rejects(retry(), { code: "expired" });
+  now = reconciledAt + DEFAULT_SPENT_KEY_RETENTION_MS - 1;
+  await assert.rejects(retry(), { code: "expired" });
+  assert.equal(runs, 0);
+  now = reconciledAt + DEFAULT_SPENT_KEY_RETENTION_MS;
+  assert.equal((await retry()).replay, false);
+  assert.equal(runs, 1);
 });

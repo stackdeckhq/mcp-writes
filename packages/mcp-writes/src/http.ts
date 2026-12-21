@@ -15,7 +15,10 @@ export function extractIdempotencyKey(headers: HttpHeaders, headerName = "idempo
         .flatMap(([, value]) => value);
   // Fetch Headers and Node join repeated fields with ", ". Keys never contain whitespace,
   // so only a comma followed by whitespace separates values and a bare comma stays in the key.
-  const keys = new Set(values.flatMap(value => value?.split(/,[ \t]+/) ?? []).map(key => key.trim()).filter(Boolean));
+  // Trim each field first, as Fetch Headers does, so raw records and Headers resolve the same key.
+  const keys = new Set(
+    values.flatMap(value => value?.trim().split(/,[ \t]+/) ?? []).map(key => key.trim()).filter(Boolean),
+  );
   if (keys.size > 1) {
     throw new WriteSafetyError("validation", "Provide a single idempotency key.", {
       details: { field: "idempotency_key" },
