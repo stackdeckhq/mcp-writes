@@ -75,7 +75,7 @@ export type SafeMcpWriteToolOptions<I, R, P = unknown, Receipt = DefaultWriteRec
      * Reuse an upstream trace ID (for example a request header) as the correlation ID.
      * Must be synchronous. Return undefined to fall back to a generated `corr_` ID. Values must be non-empty and at most 200 UTF-8 bytes.
      */
-    resolveCorrelationId?: ((args: Record<string, unknown>, extra: Extra) => string | undefined) | undefined;
+    resolveCorrelationId?: ((extra: Extra) => string | undefined) | undefined;
     parseInput?: ((args: Record<string, unknown>) => I) | undefined;
     preview?: ((input: I, ctx: WriteContext) => Promise<P> | P) | undefined;
     authorize?: ((input: I, ctx: WriteContext, extra: Extra) => Promise<boolean> | boolean) | undefined;
@@ -173,8 +173,11 @@ export function wrapMcpWriteTool<I, R, P = unknown, Receipt = DefaultWriteReceip
         throw new WriteSafetyError("validation", "MCP write arguments must be an object.");
       }
       if (resolveCorrelationId) {
-        const resolved: unknown = resolveCorrelationId(args, extra);
+        const resolved: unknown = resolveCorrelationId(extra);
         if (resolved !== undefined) {
+          if (resolved !== null && (typeof resolved === "object" || typeof resolved === "function") && typeof (resolved as { then?: unknown }).then === "function") {
+            (resolved as PromiseLike<unknown>).then(undefined, () => undefined);
+          }
           correlationId = validateCorrelationId(resolved);
         }
       }

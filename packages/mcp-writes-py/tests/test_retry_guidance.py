@@ -49,7 +49,7 @@ class RetryGuidance(unittest.TestCase):
         errors: list[str] = []
 
         @safe_write_tool(WriteGuard(store=MemoryStore()), name="op", scope="tenant",
-                         resolve_correlation_id=lambda payload, ctx: trace,
+                         resolve_correlation_id=lambda ctx: trace,
                          on_error=lambda error, cid: errors.append(cid))
         def write(value: int, ctx: WriteContext):
             seen.append(ctx.correlation_id)
@@ -75,13 +75,13 @@ class RetryGuidance(unittest.TestCase):
 
     def test_async_tool_uses_sync_resolve_correlation_id_and_rejects_awaitable(self):
         @safe_write_tool(WriteGuard(store=MemoryStore()), name="op", scope="tenant",
-                         resolve_correlation_id=lambda payload, ctx: f"trace-{payload['value']}")
+                         resolve_correlation_id=lambda ctx: "trace-sync")
         async def write(value: int):
             return value
 
-        self.assertEqual(asyncio.run(write(value=7, idempotency_key="k"))["correlation_id"], "trace-7")
+        self.assertEqual(asyncio.run(write(value=7, idempotency_key="k"))["correlation_id"], "trace-sync")
 
-        async def bad_resolve(payload, ctx):
+        async def bad_resolve(ctx):
             return "trace-async"
 
         @safe_write_tool(WriteGuard(store=MemoryStore()), name="op", scope="tenant",

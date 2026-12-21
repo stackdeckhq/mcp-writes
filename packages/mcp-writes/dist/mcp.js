@@ -76,8 +76,11 @@ export function wrapMcpWriteTool(guard, options) {
                 throw new WriteSafetyError("validation", "MCP write arguments must be an object.");
             }
             if (resolveCorrelationId) {
-                const resolved = resolveCorrelationId(args, extra);
+                const resolved = resolveCorrelationId(extra);
                 if (resolved !== undefined) {
+                    if (resolved !== null && (typeof resolved === "object" || typeof resolved === "function") && typeof resolved.then === "function") {
+                        resolved.then(undefined, () => undefined);
+                    }
                     correlationId = validateCorrelationId(resolved);
                 }
             }

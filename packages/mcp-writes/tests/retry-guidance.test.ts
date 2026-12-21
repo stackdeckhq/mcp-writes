@@ -70,7 +70,7 @@ test("resolveCorrelationId reuses upstream trace IDs and validates them", async 
   const errors: string[] = [];
   const call = wrapMcpWriteTool<Record<string, unknown>, boolean, unknown, unknown, { trace?: unknown }>(guard, {
     name: "op", scope: "tenant",
-    resolveCorrelationId: (_args, extra) => extra.trace as string | undefined,
+    resolveCorrelationId: (extra) => extra.trace as string | undefined,
     handler: (_input, ctx) => { seen.push(ctx.correlationId); return true; },
     onError: (_error, ctx) => { errors.push(ctx.correlationId); },
   });
@@ -84,13 +84,15 @@ test("resolveCorrelationId reuses upstream trace IDs and validates them", async 
   const maxUtf8 = "😀".repeat(50);
   const okUtf8 = await call({ idempotency_key: "k" }, { trace: maxUtf8 });
   assert.equal(okUtf8.structuredContent?.["correlation_id"], maxUtf8);
-  for (const trace of ["", "   ", "x".repeat(201), "😀".repeat(51), "\uD800", 42, Promise.resolve("async-trace")]) {
+  const rejected = Promise.reject(new Error("async boom"));
+  for (const trace of ["", "   ", "x".repeat(201), "😀".repeat(51), "\uD800", 42, Promise.resolve("async-trace"), rejected]) {
     const invalid = errorOf(await call({ idempotency_key: "k" }, { trace }));
     assert.equal(invalid.code, "validation");
     assert.deepEqual(invalid.details, { field: "correlationId" });
     assert.match(invalid.correlation_id, /^corr_/);
     assert.equal(errors.at(-1), invalid.correlation_id);
   }
+  await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(seen, ["trace-123"]);
 });
 

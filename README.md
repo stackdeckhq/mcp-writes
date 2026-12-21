@@ -65,7 +65,7 @@ Use `registerSafeWriteTool(server, guard, options)` from `@stackdeck/mcp-writes/
 
 **What gets hashed.** `registerSafeWriteTool` hashes the arguments after Zod validation, with schema defaults applied. An omitted field and its explicit default replay as the same write. `wrapMcpWriteTool` without `parseInput` hashes the raw arguments with only the envelope fields removed. Keep every default deterministic: a default such as `randomUUID()` or `new Date()` changes the hash on every call, so each retry returns `conflict`. Keys stay bound for the spent-key retention window, so change schemas with expand and contract deploys. See [what the hash sees](SPEC.md#what-the-hash-sees).
 
-**Tracing.** Pass `resolveCorrelationId(args, extra)` to reuse an upstream trace ID as the correlation ID. Return `undefined` to keep the generated `corr_` ID. `onEvent` listeners run after each call settles and receive an allowlisted `reason` on `outcome_unknown` events. Queue slow work instead of awaiting it inside a listener. See [guard events](SPEC.md#guard-events).
+**Tracing.** Pass a synchronous `resolveCorrelationId(extra)` to reuse an upstream trace ID as the correlation ID. Return `undefined` to keep the generated `corr_` ID. `onEvent` listeners run after each call settles and receive an allowlisted `reason` on `outcome_unknown` events. Queue slow work instead of awaiting it inside a listener. See [guard events](SPEC.md#guard-events).
 
 ### Python
 
