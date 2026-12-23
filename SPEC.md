@@ -80,7 +80,7 @@ Memory stores are unbounded by default. Set `maxEntries` in TypeScript, `max_ent
 
 A pending record holds its original input hash, creation time, current claim token, and lease deadline. A succeeded record holds the original input hash, completion time, receipt deadline, and spent-key deadline. It holds either a receipt or a terminal marker for an unavailable receipt.
 
-1. Claim a missing key with an unpredictable, process-independent token. A key with a different input hash returns `conflict` while the claim or a spent record remains.
+1. Claim a missing key with an unpredictable, process-independent token. Use a new token for every attempt, including from a custom `generateId` / `generate_id`. A repeated token can let two attempts own the same key. A key with a different input hash returns `conflict` while the claim or a spent record remains.
 2. A live claim returns `in_progress` with a retry delay. After the lease expires, the same input returns `outcome_unknown`. The original owner can still record its outcome. A competing caller never takes over an expired claim.
 3. Only the current owner may extend, complete, or release a pending claim. Extend a live lease from the store's current time and keep the later of the old and new deadlines. A completion with a token that already completed the same record acknowledges the previous completion.
 4. On a successful completion, `ttlMs` controls replay duration. Its default is 24 hours. `spentKeyRetentionMs` controls the total retention measured from completion. When omitted, use the larger of the TTL and the configured retention default (seven days unless overridden). This also applies to operator reconciliation. An explicit retention shorter than the TTL fails validation.

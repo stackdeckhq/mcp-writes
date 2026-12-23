@@ -348,6 +348,7 @@ class WriteGuard:
         self._default_ttl_ms = default_ttl_ms
         self._default_retention_ms = retention(default_ttl_ms, default_spent_key_retention_ms)
         self._clock = clock
+        # Must return a new, unpredictable value on every call. A repeated claim token can let two attempts own one key.
         self._generate_id = generate_id
 
     def execute(

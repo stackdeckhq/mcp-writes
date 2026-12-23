@@ -772,7 +772,8 @@ class MysqlStore:
             if not rows:
                 continue
             # Drivers with CLIENT_FOUND_ROWS report one row for a duplicate too, so confirm the row is this claim.
-            if inserted == 1 and tuple(rows[0][:2]) == ("in_progress", claim_token) and int(rows[0][4]) == now:
+            # That relies on each attempt having its own claim token.
+            if inserted == 1 and tuple(rows[0][:3]) == ("in_progress", claim_token, input_hash) and int(rows[0][4]) == now:
                 return ClaimResult("claimed")
             existing = _decode_claim(rows[0], now)
             if (existing.outcome != "existing" or not existing.record or existing.record.get("replayUnavailable")

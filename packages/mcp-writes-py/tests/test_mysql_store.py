@@ -48,10 +48,17 @@ class MysqlTests(unittest.TestCase):
         resolver.assert_called_once_with()
 
     def test_duplicate_reported_as_one_row_is_not_a_claim(self):
-        other = ("in_progress", "other", "hash", None, 100, None, 110, None, None)
-        query = Mock(side_effect=[1, [other]])
-        self.assertEqual(MysqlStore(query).claim(**CLAIM, now_ms=100).outcome, "in_progress")
-        self.assertIn("ON DUPLICATE KEY UPDATE", query.call_args_list[0].args[0])
+        for affected, row, outcome in (
+            (0, ("in_progress", "owner", "hash", None, 100, None, 110, None, None), "in_progress"),
+            (1, ("in_progress", "other", "hash", None, 100, None, 110, None, None), "in_progress"),
+            (1, ("in_progress", "owner", "hash", None, 99, None, 110, None, None), "in_progress"),
+            (1, ("in_progress", "owner", "different", None, 100, None, 110, None, None), "in_progress"),
+            (1, ("succeeded", "owner", "hash", "{}", 100, 100, None, 200, 300), "existing"),
+        ):
+            with self.subTest(affected=affected, row=row):
+                query = Mock(side_effect=[affected, [row]])
+                self.assertEqual(MysqlStore(query).claim(**CLAIM, now_ms=100).outcome, outcome)
+                self.assertIn("ON DUPLICATE KEY UPDATE", query.call_args_list[0].args[0])
 
     def test_expired_key_is_reclaimed_by_a_guarded_update(self):
         expired = ("succeeded", "old", "hash", "{}", 1, 2, None, 3, 4)

@@ -191,7 +191,10 @@ export interface WriteGuardOptions {
     defaultSpentKeyRetentionMs?: number;
     /** Test clock override. Distributed stores otherwise use their server clock. */
     clock?: () => number;
-    /** Injectable ID generator for claim tokens and correlation IDs. */
+    /**
+     * Injectable ID generator for claim tokens and correlation IDs. Return a new, unpredictable value on every call.
+     * A repeated claim token can let two attempts own the same key.
+     */
     generateId?: (prefix: string) => string;
 }
 export type ReceiptHooks<I, R, Receipt> = {

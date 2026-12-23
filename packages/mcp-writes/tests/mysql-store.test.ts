@@ -54,10 +54,19 @@ test("MySQL retries a concurrent deletion with one client and one time sample", 
 });
 
 test("MySQL does not treat a duplicate reported as one row as a claim", async () => {
-  const { store, calls } = mock(1, [{ status: "in_progress", claim_token: "Other", input_hash: "hash",
-    created_at_ms: 100, lease_expires_at_ms: 110 }]);
-  assert.equal((await store.claim(claim)).outcome, "in_progress");
-  assert.match(calls[0]?.sql ?? "", /ON DUPLICATE KEY UPDATE/);
+  const own = { status: "in_progress", claim_token: "Owner", input_hash: "hash", created_at_ms: 100, lease_expires_at_ms: 110 };
+  const spent = { status: "succeeded", receipt_json: "{}", completed_at_ms: 100, expires_at_ms: 200, retain_until_ms: 300 };
+  for (const [affected, change, outcome] of [
+    [0, {}, "in_progress"],
+    [1, { claim_token: "Other" }, "in_progress"],
+    [1, { created_at_ms: 99 }, "in_progress"],
+    [1, { input_hash: "different" }, "in_progress"],
+    [1, spent, "existing"],
+  ] as const) {
+    const { store, calls } = mock(affected, [{ ...own, ...change }]);
+    assert.equal((await store.claim(claim)).outcome, outcome, JSON.stringify(change));
+    assert.match(calls[0]?.sql ?? "", /ON DUPLICATE KEY UPDATE/);
+  }
 });
 
 test("MySQL reclaims an expired key with a guarded update", async () => {
@@ -188,7 +197,7 @@ test.skipIf(!url)("live MySQL conformance, concurrent claims and operator vector
       assert.equal(first.length, 1, `${isolation}: one receipt for a new key`);
       assert.deepEqual(await check("finished key", () => sharedKey, 0), first);
       // Past spent-key retention, one transaction reclaims the key and the rest replay its new receipt.
-      await pool.query(`UPDATE ${txTable} SET expires_at_ms = 1, retain_until_ms = 1 WHERE idempotency_key = ?`, [sharedKey]);
+      await pool.query(`UPDATE ${txTable} SET completed_at_ms = 1, expires_at_ms = 2, retain_until_ms = 3 WHERE idempotency_key = ?`, [sharedKey]);
       const reclaimed = await check("expired key", () => sharedKey, 1);
       assert.equal(reclaimed.length, 1, `${isolation}: one receipt for a reclaimed key`);
       assert.notDeepEqual(reclaimed, first, `${isolation}: no stale receipt`);

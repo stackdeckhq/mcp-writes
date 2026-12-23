@@ -100,8 +100,9 @@ export function createMysqlStore({ client, tableName = DEFAULT_TABLE, schemaName
           ON DUPLICATE KEY UPDATE claim_token = ${table}.claim_token`, [...key, ...fields]);
                 const { rows } = await db.query(`SELECT * FROM ${table} WHERE ${KEY} FOR SHARE`, key);
                 // Drivers with CLIENT_FOUND_ROWS report one row for a duplicate too, so confirm the row is this claim.
+                // That relies on each attempt having its own claim token.
                 if (insert.affectedRows === 1 && rows[0]?.["status"] === "in_progress" && rows[0]["claim_token"] === claimToken &&
-                    Number(rows[0]["created_at_ms"]) === now)
+                    rows[0]["input_hash"] === inputHash && Number(rows[0]["created_at_ms"]) === now)
                     return { outcome: "claimed" };
                 if (!rows[0])
                     continue;
