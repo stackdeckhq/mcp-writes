@@ -30,7 +30,8 @@ class MysqlTests(unittest.TestCase):
         query.assert_called_once_with(MYSQL_SCHEMA_SQL, ())
 
     def test_resolver_once_for_contended_claim(self):
-        query = Mock(side_effect=[[("100",)], 0, [], 1])
+        ours = ("in_progress", "owner", "hash", None, 100, None, 110, None, None)
+        query = Mock(side_effect=[[("100",)], 0, [], 1, [ours]])
         resolver = Mock(return_value=query)
         store = MysqlStore(client=resolver)
         self.assertEqual(store.claim(**CLAIM).outcome, "claimed")
@@ -45,6 +46,25 @@ class MysqlTests(unittest.TestCase):
         for overrides in ({"scope": "x "}, {"claim_token": "x" * 129}, {"operation": "x" * 192}):
             self.assertRaises(WriteSafetyError, store.claim, **(CLAIM | overrides))
         resolver.assert_called_once_with()
+
+    def test_duplicate_reported_as_one_row_is_not_a_claim(self):
+        for affected, row, outcome in (
+            (0, ("in_progress", "owner", "hash", None, 100, None, 110, None, None), "in_progress"),
+            (1, ("in_progress", "other", "hash", None, 100, None, 110, None, None), "in_progress"),
+            (1, ("in_progress", "owner", "hash", None, 99, None, 110, None, None), "in_progress"),
+            (1, ("in_progress", "owner", "different", None, 100, None, 110, None, None), "in_progress"),
+            (1, ("succeeded", "owner", "hash", "{}", 100, 100, None, 200, 300), "existing"),
+        ):
+            with self.subTest(affected=affected, row=row):
+                query = Mock(side_effect=[affected, [row]])
+                self.assertEqual(MysqlStore(query).claim(**CLAIM, now_ms=100).outcome, outcome)
+                self.assertIn("ON DUPLICATE KEY UPDATE", query.call_args_list[0].args[0])
+
+    def test_expired_key_is_reclaimed_by_a_guarded_update(self):
+        expired = ("succeeded", "old", "hash", "{}", 1, 2, None, 3, 4)
+        query = Mock(side_effect=[1, [expired], 1])
+        self.assertEqual(MysqlStore(query).claim(**CLAIM, now_ms=100).outcome, "claimed")
+        self.assertIn("retain_until_ms <=", query.call_args.args[0])
 
     def test_marker_and_owner_checks(self):
         marker = ("succeeded", "owner", "hash", None, 1, 2, None, 3, 4)

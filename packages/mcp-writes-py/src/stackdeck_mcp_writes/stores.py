@@ -719,7 +719,7 @@ def _mysql_now(query: MysqlQuery, now_ms: int | None) -> int:
 
 
 def _mysql_key(scope: str, operation: str, key: str) -> tuple[str, str, str]:
-    # utf8mb4_bin pads comparisons with spaces. Reject aliases before INSERT IGNORE.
+    # utf8mb4_bin pads comparisons with spaces. Reject aliases before INSERT.
     if any(
         len(s) > limit or s.endswith(" ") or any(0xD800 <= ord(ch) <= 0xDFFF for ch in s)
         for s, limit in ((scope, 191), (operation, 191), (key, 200))
@@ -761,15 +761,20 @@ class MysqlStore:
         now = _mysql_now(query, now_ms)
         fields = (claim_token, input_hash, now, deadline(now, lease_ms, "lease_ms"))
         for _ in range(3):
-            if _mysql_count(query, f"""INSERT IGNORE INTO {self._table}
+            # INSERT IGNORE share-locks an existing row, so reclaiming it deadlocks concurrent transactions on the
+            # S -> X upgrade. This no-op update takes the exclusive lock up front, at every isolation level.
+            inserted = _mysql_count(query, f"""INSERT INTO {self._table}
                 (scope, operation, idempotency_key, status, claim_token, input_hash, created_at_ms, lease_expires_at_ms)
-                VALUES (%s, %s, %s, 'in_progress', %s, %s, %s, %s)""", (*key, *fields)):
-                return ClaimResult("claimed")
-            # A shared locking read sees the latest committed version without an S -> X lock upgrade.
+                VALUES (%s, %s, %s, 'in_progress', %s, %s, %s, %s)
+                ON DUPLICATE KEY UPDATE claim_token = {self._table}.claim_token""", (*key, *fields))
             rows = _mysql_rows(query, f"""SELECT {_SQL_FIELDS.format(receipt='receipt_json')} FROM {self._table}
                 WHERE {self._key_where} FOR SHARE""", key)
             if not rows:
                 continue
+            # Drivers with CLIENT_FOUND_ROWS report one row for a duplicate too, so confirm the row is this claim.
+            # That relies on each attempt having its own claim token.
+            if inserted == 1 and tuple(rows[0][:3]) == ("in_progress", claim_token, input_hash) and int(rows[0][4]) == now:
+                return ClaimResult("claimed")
             existing = _decode_claim(rows[0], now)
             if (existing.outcome != "existing" or not existing.record or existing.record.get("replayUnavailable")
                     or existing.record["retainUntilMs"] > now):
