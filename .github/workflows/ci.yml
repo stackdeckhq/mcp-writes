@@ -71,7 +71,7 @@ jobs:
         run: |
           uv run --python 3.12 --with 'fastmcp==4.2.6' --with 'psycopg[binary]==3.3.6' --with 'redis==7.4.0' sh -c '
             export MCP_WRITES_PYTHON="$(command -v python)"
-            pnpm test:ts && pnpm test:py
+            pnpm test:ts --reporter=verbose && pnpm test:py
           '
       - name: Official Python MCP SDK 1.x integration
         env:
