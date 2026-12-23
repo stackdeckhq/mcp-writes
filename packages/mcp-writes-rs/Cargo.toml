@@ -1,6 +1,6 @@
 [package]
 name = "stackdeck-mcp-writes"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Safe writes for MCP servers: idempotency keys, conflict checks, in-flight locks, dry-run previews, and write receipts. Zero dependencies."

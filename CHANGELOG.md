@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-23)
 
 - Fix MySQL `ER_LOCK_DEADLOCK` when concurrent caller-owned transactions reuse a key past its spent-key retention. A claim now takes the row's exclusive lock in its first statement instead of upgrading the shared lock `INSERT IGNORE` takes. One transaction reclaims the key and the rest replay its new receipt. New keys cost one extra read, and open transactions that replay the same key now wait for each other. A transaction that claims several keys, replays included, must claim them in a consistent order to avoid deadlocks. The live MySQL test covers new, finished, expired and distinct keys at three isolation levels.
+- Document that every claim attempt needs its own claim token, which matters if you supply `generateId` or call a store directly. MySQL stores now also check the input hash before confirming a claim.
 - Strengthen the public `outcome_unknown` and `conflict` messages in all three languages. Both now tell an autonomous agent not to retry with a new idempotency key. Conformance vectors lock the text.
 - Rust now returns the same `conflict` message when the key is bound to different input while a claim is in progress.
 - Add `resolveCorrelationId` to the TypeScript MCP adapter and `resolve_correlation_id` to the Python adapter so a tool can reuse an upstream trace ID.
