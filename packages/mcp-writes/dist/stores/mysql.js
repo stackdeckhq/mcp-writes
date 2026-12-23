@@ -92,13 +92,17 @@ export function createMysqlStore({ client, tableName = DEFAULT_TABLE, schemaName
             const now = await clock(db, input.nowMs);
             const fields = [claimToken, inputHash, now, deadline(now, input.leaseMs, "leaseMs")];
             for (let attempt = 0; attempt < 3; attempt++) {
-                const insert = await db.query(`INSERT IGNORE INTO ${table}
+                // INSERT IGNORE share-locks an existing row, so reclaiming it deadlocks concurrent transactions on the
+                // S -> X upgrade. This no-op update takes the exclusive lock up front, at every isolation level.
+                const insert = await db.query(`INSERT INTO ${table}
           (scope, operation, idempotency_key, status, claim_token, input_hash, created_at_ms, lease_expires_at_ms)
-          VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?)`, [...key, ...fields]);
-                if (insert.affectedRows === 1)
-                    return { outcome: "claimed" };
-                // A shared locking read sees the latest committed version without an S -> X lock upgrade.
+          VALUES (?, ?, ?, 'in_progress', ?, ?, ?, ?)
+          ON DUPLICATE KEY UPDATE claim_token = ${table}.claim_token`, [...key, ...fields]);
                 const { rows } = await db.query(`SELECT * FROM ${table} WHERE ${KEY} FOR SHARE`, key);
+                // Drivers with CLIENT_FOUND_ROWS report one row for a duplicate too, so confirm the row is this claim.
+                if (insert.affectedRows === 1 && rows[0]?.["status"] === "in_progress" && rows[0]["claim_token"] === claimToken &&
+                    Number(rows[0]["created_at_ms"]) === now)
+                    return { outcome: "claimed" };
                 if (!rows[0])
                     continue;
                 const prior = sqlClaimRecord(rows[0], now);

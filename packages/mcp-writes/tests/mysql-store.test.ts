@@ -43,13 +43,28 @@ test("MySQL migration is one statement and quotes validated identifiers", async 
 });
 
 test("MySQL retries a concurrent deletion with one client and one time sample", async () => {
-  const { store, calls, resolutions } = mock([{ now_ms: "100" }], 0, [], 1);
+  const { store, calls, resolutions } = mock([{ now_ms: "100" }], 0, [], 1,
+    [{ status: "in_progress", claim_token: "Owner", input_hash: "hash", created_at_ms: "100", lease_expires_at_ms: "110" }]);
   assert.equal((await store.claim({ ...claim, nowMs: undefined })).outcome, "claimed");
   assert.equal(resolutions(), 1);
   assert.match(calls[0]?.sql ?? "", /UTC_TIMESTAMP\(3\)/);
   assert.deepEqual(calls[1]?.params.slice(-2), [100, 110]);
   assert.match(calls[2]?.sql ?? "", /FOR SHARE/);
   assert.deepEqual(calls[1], calls[3]);
+});
+
+test("MySQL does not treat a duplicate reported as one row as a claim", async () => {
+  const { store, calls } = mock(1, [{ status: "in_progress", claim_token: "Other", input_hash: "hash",
+    created_at_ms: 100, lease_expires_at_ms: 110 }]);
+  assert.equal((await store.claim(claim)).outcome, "in_progress");
+  assert.match(calls[0]?.sql ?? "", /ON DUPLICATE KEY UPDATE/);
+});
+
+test("MySQL reclaims an expired key with a guarded update", async () => {
+  const { store, calls } = mock(1, [{ status: "succeeded", claim_token: "Old", input_hash: "hash", receipt_json: "{}",
+    created_at_ms: 1, completed_at_ms: 2, expires_at_ms: 3, retain_until_ms: 4 }], 1);
+  assert.equal((await store.claim(claim)).outcome, "claimed");
+  assert.match(calls[2]?.sql ?? "", /^UPDATE .*retain_until_ms <= \?$/s);
 });
 
 test("MySQL preserves unavailable markers, same-owner completion and live longer leases", async () => {
@@ -125,25 +140,26 @@ test.skipIf(!url)("live MySQL conformance, concurrent claims and operator vector
     assert.ok((await store.reconcile({ ...claim, action: "release", revision: marker.revision, nowMs: 105 })).updated);
     assert.equal((await store.claim({ ...claim, nowMs: undefined })).outcome, "claimed");
 
-    // 10 concurrent caller-owned transactions claiming the same key (fresh burst + replay burst).
+    // 10 concurrent caller-owned transactions per burst.
     const txTable = tableName;
     const bizTable = "biz_" + randomUUID().replaceAll("-", "");
     await pool.query(`CREATE TABLE ${bizTable} (id INT AUTO_INCREMENT PRIMARY KEY, tag VARCHAR(64) NOT NULL)`);
     tables.push(bizTable);
-    const runTxBurst = (idemKey: string) => Promise.all(Array.from({ length: 10 }, async (_, idx) => {
+    const runTxBurst = (idemKey: (idx: number) => string, isolation: string) => Promise.all(Array.from({ length: 10 }, async (_, idx) => {
       const conn = await pool.getConnection();
       try {
+        await conn.query(`SET TRANSACTION ISOLATION LEVEL ${isolation}`);
         await conn.beginTransaction();
         const txStore = createMysqlStore({ client: () => mysql2Client(conn), tableName: txTable });
         const guard = createWriteGuard({ store: txStore });
         const out = await guard.execute({
           operation: "order.create",
           scope: "tenant",
-          idempotencyKey: idemKey,
+          idempotencyKey: idemKey(idx),
           input: { sku: "abc" },
           handler: async () => {
             await conn.query(`INSERT INTO ${bizTable} (tag) VALUES (?)`, [`w${idx}`]);
-            return { ok: true };
+            return { id: randomUUID() };
           },
         });
         await conn.commit();
@@ -155,13 +171,29 @@ test.skipIf(!url)("live MySQL conformance, concurrent claims and operator vector
         conn.release();
       }
     }));
-    const freshBurst = await runTxBurst("tx-burst-1");
-    assert.equal(freshBurst.filter(o => !o.dryRun && !o.replay).length, 1);
-    assert.equal(freshBurst.filter(o => !o.dryRun && o.replay).length, 9);
-    const [bizRows] = await pool.query(`SELECT COUNT(*) AS c FROM ${bizTable}`) as [{ c: number }[], unknown];
-    assert.equal(Number(bizRows[0]?.c), 1);
-    const replayBurst = await runTxBurst("tx-burst-1");
-    assert.equal(replayBurst.filter(o => !o.dryRun && o.replay).length, 10);
+    // SERIALIZABLE turns a plain SELECT into a locking read, so a claim must not probe for a missing key first.
+    let writes = 0;
+    for (const isolation of ["REPEATABLE READ", "READ COMMITTED", "SERIALIZABLE"]) {
+      const sharedKey = isolation.replace(" ", "-");
+      const check = async (label: string, idemKey: (idx: number) => string, created: number) => {
+        const burst = await runTxBurst(idemKey, isolation);
+        assert.equal(burst.filter(o => !o.dryRun && !o.replay).length, created, `${isolation} ${label}: created`);
+        assert.equal(burst.filter(o => !o.dryRun && o.replay).length, 10 - created, `${isolation} ${label}: replayed`);
+        writes += created;
+        const [rows] = await pool.query(`SELECT COUNT(*) AS c FROM ${bizTable}`) as [{ c: number }[], unknown];
+        assert.equal(Number(rows[0]?.c), writes, `${isolation} ${label}: business rows`);
+        return [...new Set(burst.map(o => o.dryRun ? "" : o.result.id))];
+      };
+      const first = await check("new key", () => sharedKey, 1);
+      assert.equal(first.length, 1, `${isolation}: one receipt for a new key`);
+      assert.deepEqual(await check("finished key", () => sharedKey, 0), first);
+      // Past spent-key retention, one transaction reclaims the key and the rest replay its new receipt.
+      await pool.query(`UPDATE ${txTable} SET expires_at_ms = 1, retain_until_ms = 1 WHERE idempotency_key = ?`, [sharedKey]);
+      const reclaimed = await check("expired key", () => sharedKey, 1);
+      assert.equal(reclaimed.length, 1, `${isolation}: one receipt for a reclaimed key`);
+      assert.notDeepEqual(reclaimed, first, `${isolation}: no stale receipt`);
+      await check("distinct new keys", idx => `${sharedKey}-${idx}`, 10);
+    }
   } finally {
     try {
       for (const table of tables) await pool.query("DROP TABLE " + table);
