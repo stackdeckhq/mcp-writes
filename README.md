@@ -371,6 +371,8 @@ Direct guards can bind extra server-controlled JSON context to the input hash in
 
 Direct TypeScript and Python guards add a replay hook for access checks that need the resolved result. TypeScript captures the hook when `execute` starts. Both MCP adapters pass these through. In TypeScript, `wrapMcpWriteTool` and `registerSafeWriteTool` accept `resolveBindingContext(input, extra)` and `onReplay(result, input, ctx, extra)`. In Python, `safe_write_tool` accepts `resolve_binding_context(data, server_ctx)` and `on_replay(result, data, write_ctx)`. PostgreSQL and MySQL stores can resolve a tenant-scoped request connection at call time. Python request connections can run concurrently. Set `schemaName` in TypeScript or `schema_name` in Python to select a PostgreSQL schema or MySQL database explicitly.
 
+If you own the PostgreSQL transaction, concurrent claims on the same key can raise SQLSTATE `40001` at `REPEATABLE READ` or `SERIALIZABLE`. Roll back and retry the whole transaction with the same idempotency key. This race does not raise `40001` at `READ COMMITTED`.
+
 In TypeScript and Python, Memory, SQLite, PostgreSQL and MySQL stores can list and reconcile stuck writes. Use the last record's `cursor` to fetch the next page. Pass the record's `revision` along with its key and input hash so an older operator decision cannot change a later attempt. See the [TypeScript guide](packages/mcp-writes/README.md), [Python guide](packages/mcp-writes-py/README.md), [Rust guide](packages/mcp-writes-rs/README.md), and [upgrade notes](CHANGELOG.md#upgrading-from-010).
 
 ## Concurrency stress and overhead
